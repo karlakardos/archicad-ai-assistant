@@ -1,0 +1,61 @@
+from io import BytesIO
+import json
+import unittest
+from unittest.mock import patch
+
+from archicad_ai_assistant.model_client import LMStudioClient
+
+
+class LMStudioClientTests(unittest.TestCase):
+    def test_generate_sends_prompt_and_returns_response(self) -> None:
+        response_body = {
+            "choices": [
+                {"message": {"content": "Local model connection works."}}
+            ]
+        }
+        client = LMStudioClient()
+
+        with patch(
+            "archicad_ai_assistant.model_client.urlopen",
+            return_value=BytesIO(json.dumps(response_body).encode("utf-8")),
+        ) as mock_urlopen:
+            result = client.generate(
+                "Reply exactly: Local model connection works."
+            )
+
+        self.assertEqual(result, "Local model connection works.")
+        request = mock_urlopen.call_args.args[0]
+        self.assertEqual(
+            request.full_url,
+            "http://localhost:1234/v1/chat/completions",
+        )
+        self.assertEqual(request.method, "POST")
+        self.assertEqual(
+            json.loads(request.data),
+            {
+                "model": "qwen2.5-3b-instruct-mlx",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Reply exactly: Local model connection works.",
+                    }
+                ],
+                "temperature": 0.1,
+                "max_tokens": 64,
+                "stream": False,
+            },
+        )
+        mock_urlopen.assert_called_once_with(request, timeout=180)
+
+    def test_generate_rejects_empty_prompt(self) -> None:
+        client = LMStudioClient()
+
+        with patch("archicad_ai_assistant.model_client.urlopen") as mock_urlopen:
+            with self.assertRaises(ValueError):
+                client.generate("  ")
+
+        mock_urlopen.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
