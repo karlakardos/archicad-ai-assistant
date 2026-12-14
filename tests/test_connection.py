@@ -9,7 +9,32 @@ def element(guid: str) -> SimpleNamespace:
 
 
 def element_type(name: str) -> SimpleNamespace:
-    return SimpleNamespace(elementType=name)
+    return SimpleNamespace(
+        typeOfElement=SimpleNamespace(elementType=name),
+        error=None,
+    )
+
+
+def property_value(
+    value_type: str, status: str, value: object = None
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        type=value_type,
+        status=status,
+        value=value,
+    )
+
+
+def property_values_result(
+    *values: SimpleNamespace,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        propertyValues=[
+            SimpleNamespace(propertyValue=value, error=None)
+            for value in values
+        ],
+        error=None,
+    )
 
 
 class ArchicadConnectionTests(unittest.TestCase):
@@ -20,9 +45,31 @@ class ArchicadConnectionTests(unittest.TestCase):
             GetTypesOfElements=lambda element_ids: [
                 element_type("Wall") for _ in element_ids
             ],
+            GetPropertyIds=lambda properties: [
+                SimpleNamespace(
+                    propertyId=SimpleNamespace(
+                        guid=f"property-{property.nonLocalizedName}"
+                    ),
+                    error=None,
+                )
+                for property in properties
+            ],
+        )
+        self.commands.GetPropertyValuesOfElements = (
+            lambda element_ids, property_ids: []
         )
         self.connection = ArchicadConnection(
-            SimpleNamespace(commands=self.commands)
+            SimpleNamespace(
+                commands=self.commands,
+                types=SimpleNamespace(
+                    BuiltInPropertyUserId=lambda name: SimpleNamespace(
+                        nonLocalizedName=name
+                    )
+                ),
+                utilities=SimpleNamespace(
+                    GetValueFromPropertyValue=lambda property_id, value: value.value
+                ),
+            )
         )
 
     def test_get_element_count(self) -> None:
@@ -52,6 +99,53 @@ class ArchicadConnectionTests(unittest.TestCase):
             with self.subTest(limit=limit):
                 with self.assertRaises(ValueError):
                     self.connection.list_elements(limit=limit)
+
+    def test_get_element_properties_returns_values_and_status(self) -> None:
+        self.commands.GetPropertyValuesOfElements = (
+            lambda element_ids, property_ids: [
+                property_values_result(
+                    property_value("length", "normal", 0.3)
+                ),
+                property_values_result(
+                    property_value("length", "notAvailable")
+                ),
+            ]
+        )
+
+        result = self.connection.get_element_properties(["General_Thickness"])
+
+        self.assertEqual(result["total_count"], 2)
+        self.assertEqual(
+            result["elements"],
+            [
+                {
+                    "guid": "wall-1",
+                    "type": "Wall",
+                    "properties": {
+                        "General_Thickness": {
+                            "type": "length",
+                            "status": "normal",
+                            "value": 0.3,
+                        }
+                    },
+                },
+                {
+                    "guid": "wall-2",
+                    "type": "Wall",
+                    "properties": {
+                        "General_Thickness": {
+                            "type": "length",
+                            "status": "notAvailable",
+                            "value": None,
+                        }
+                    },
+                },
+            ],
+        )
+
+    def test_get_element_properties_rejects_empty_property_list(self) -> None:
+        with self.assertRaises(ValueError):
+            self.connection.get_element_properties([])
 
 
 if __name__ == "__main__":

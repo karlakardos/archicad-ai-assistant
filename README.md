@@ -14,6 +14,9 @@ that package and does not create or modify Archicad elements.
 
 The server uses Graphisoft's tested `ACConnection.connect()`,
 `GetAllElements()`, and `GetTypesOfElements()` calls.
+The connection adapter also reads built-in element properties through
+`GetPropertyIds()` and `GetPropertyValuesOfElements()`. Property reads are
+available to Python code only; they are not yet exposed as MCP tools.
 
 ## Install
 
@@ -105,3 +108,22 @@ the JSON API enabled before calling the tools.
 
 Both tools use only local MCP stdio and the local Archicad connection. There
 are no drawing or modification tools.
+
+## Read Archicad element properties from Python
+
+The connection adapter can read named built-in properties from the current
+plan. For example, with Archicad open and its JSON API available:
+
+```python
+from archicad_ai_assistant.archicad_connection import ArchicadConnection
+
+archicad = ArchicadConnection()
+result = archicad.get_element_properties(
+    ["General_ElementID", "General_Height", "General_Width", "General_Thickness"]
+)
+print(result)
+```
+
+The result includes element GUIDs, element types, and each property's type,
+availability status, and value. Archicad length property values are in metres.
+This method is read-only and is not connected to the local model client.
