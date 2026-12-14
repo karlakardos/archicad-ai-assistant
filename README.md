@@ -52,22 +52,23 @@ LM Studio to be running.
 
 ## Local model interpretation evaluation
 
-This opt-in evaluation sends one architectural instruction to the local model
-with LM Studio's JSON Schema response format, then validates the raw response
-and extracted values with Pydantic. It compares dimensions after explicitly
-converting units to metres, while preserving and printing the unmodified raw
-response. It does not connect to Archicad. Start the LM Studio server first,
-then run only this evaluation module:
+This opt-in robustness evaluation sends three alternative formulations and
+the original successful V3 prompt to the local model, using the same LM
+Studio JSON Schema and Pydantic validation for all four cases. It prints and
+preserves each raw response, then explicitly converts units to metres for
+comparison. The two footprint sides are compared without regard to order, so
+reversing “5 by 4” to “4 by 5” is accepted. It does not connect to Archicad.
+Start the LM Studio server first, then run only this evaluation module:
 
 ```bash
 python3 -m unittest discover -s tests -p evaluate_local_model.py -v
 ```
 
 The module is named separately so ordinary test discovery does not call the
-live model. The prompt, schema, expected values, and validation rules are kept
-together for repeatable comparisons with other model providers. Structured
-output constrains JSON layout, so this evaluates extraction under that
-constraint rather than free-form JSON formatting.
+live model. The formulations, schema, expected values, and validation rules
+are kept together for repeatable comparisons with other model providers.
+Structured output constrains JSON layout, so this evaluates extraction under
+that constraint rather than free-form JSON formatting.
 
 ## Claude Desktop
 
