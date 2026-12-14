@@ -56,6 +56,42 @@ class LMStudioClientTests(unittest.TestCase):
 
         mock_urlopen.assert_not_called()
 
+    def test_generate_uses_configured_max_tokens(self) -> None:
+        response_body = {"choices": [{"message": {"content": "Response."}}]}
+        client = LMStudioClient(max_tokens=256)
+
+        with patch(
+            "archicad_ai_assistant.model_client.urlopen",
+            return_value=BytesIO(json.dumps(response_body).encode("utf-8")),
+        ) as mock_urlopen:
+            client.generate("Test prompt.")
+
+        request = mock_urlopen.call_args.args[0]
+        self.assertEqual(json.loads(request.data)["max_tokens"], 256)
+
+    def test_generate_includes_optional_response_format(self) -> None:
+        response_body = {"choices": [{"message": {"content": "{}"}}]}
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "example",
+                "schema": {"type": "object"},
+            },
+        }
+        client = LMStudioClient()
+
+        with patch(
+            "archicad_ai_assistant.model_client.urlopen",
+            return_value=BytesIO(json.dumps(response_body).encode("utf-8")),
+        ) as mock_urlopen:
+            client.generate("Return JSON.", response_format=response_format)
+
+        request = mock_urlopen.call_args.args[0]
+        self.assertEqual(
+            json.loads(request.data)["response_format"],
+            response_format,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

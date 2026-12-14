@@ -14,6 +14,7 @@ class LMStudioClient:
         model_id: str = "qwen2.5-3b-instruct-mlx",
         base_url: str = "http://localhost:1234/v1",
         timeout: float = 180,
+        max_tokens: int = 64,
     ) -> None:
         if not model_id.strip():
             raise ValueError("model_id cannot be empty.")
@@ -21,23 +22,33 @@ class LMStudioClient:
             raise ValueError("base_url cannot be empty.")
         if timeout <= 0:
             raise ValueError("timeout must be greater than zero.")
+        if max_tokens < 1:
+            raise ValueError("max_tokens must be at least 1.")
 
         self._model_id = model_id
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
+        self._max_tokens = max_tokens
 
-    def generate(self, prompt: str) -> str:
+    def generate(
+        self,
+        prompt: str,
+        response_format: dict[str, object] | None = None,
+    ) -> str:
         """Return the assistant response for a single user prompt."""
         if not prompt.strip():
             raise ValueError("prompt cannot be empty.")
 
-        payload = {
+        payload: dict[str, object] = {
             "model": self._model_id,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.1,
-            "max_tokens": 64,
+            "max_tokens": self._max_tokens,
             "stream": False,
         }
+        if response_format is not None:
+            payload["response_format"] = response_format
+
         request = Request(
             f"{self._base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),

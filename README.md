@@ -10,6 +10,7 @@ that package and does not create or modify Archicad elements.
 - Python 3.14.4, in the same Python environment where
   `archicad` 30.3000 is installed.
 - The MCP Python SDK (`mcp`).
+- Pydantic 2, used by the local-model interpretation evaluation.
 
 The server uses Graphisoft's tested `ACConnection.connect()`,
 `GetAllElements()`, and `GetTypesOfElements()` calls.
@@ -48,6 +49,25 @@ print(client.generate("Reply with a short greeting."))
 
 The model-client unit tests use a mocked HTTP response and do not require
 LM Studio to be running.
+
+## Local model interpretation evaluation
+
+This opt-in evaluation sends one architectural instruction to the local model
+with LM Studio's JSON Schema response format, then validates the raw response
+and extracted values with Pydantic. It compares dimensions after explicitly
+converting units to metres, while preserving and printing the unmodified raw
+response. It does not connect to Archicad. Start the LM Studio server first,
+then run only this evaluation module:
+
+```bash
+python3 -m unittest discover -s tests -p evaluate_local_model.py -v
+```
+
+The module is named separately so ordinary test discovery does not call the
+live model. The prompt, schema, expected values, and validation rules are kept
+together for repeatable comparisons with other model providers. Structured
+output constrains JSON layout, so this evaluates extraction under that
+constraint rather than free-form JSON formatting.
 
 ## Claude Desktop
 
