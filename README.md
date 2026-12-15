@@ -15,8 +15,9 @@ that package and does not create or modify Archicad elements.
 The server uses Graphisoft's tested `ACConnection.connect()`,
 `GetAllElements()`, and `GetTypesOfElements()` calls.
 The connection adapter also reads built-in element properties through
-`GetPropertyIds()` and `GetPropertyValuesOfElements()`. Property reads are
-available to Python code only; they are not yet exposed as MCP tools.
+`GetPropertyIds()` and `GetPropertyValuesOfElements()`. The element analysis
+tool passes selected read-only properties to the local model; raw property
+retrieval is not exposed as a separate MCP tool.
 
 ## Install
 
@@ -105,8 +106,12 @@ the JSON API enabled before calling the tools.
   plan and returns its element count.
 - `list_archicad_elements`: returns current-plan element GUIDs and types. The
   default limit is 100; the maximum is 500.
+- `analyze_archicad_elements`: reads element IDs, types, layer names, and
+  dimensions, then asks the local model for evidence-backed potential
+  inconsistencies. The default limit is 100; the maximum is 500.
 
-Both tools use only local MCP stdio and the local Archicad connection. There
+All tools use only local MCP stdio and the local Archicad connection. The
+analysis tool also requires the LM Studio local server to be running. There
 are no drawing or modification tools.
 
 ## Read Archicad element properties from Python
@@ -126,4 +131,11 @@ print(result)
 
 The result includes element GUIDs, element types, and each property's type,
 availability status, and value. Archicad length property values are in metres.
-This method is read-only and is not connected to the local model client.
+This method is read-only. The `analyze_archicad_elements` MCP tool reuses this
+reader for `General_ElementID`, `ModelView_LayerName`, `General_Height`,
+`General_Width`, and `General_Thickness`, then sends the structured records to
+Qwen through LM Studio. Findings include their status, affected element IDs
+and GUIDs, explanation, and the exact property values used as evidence.
+Unavailable values remain unavailable; they are not treated as zero. Layer or
+dimension differences are reported as potential issues unless the supplied
+data establishes a direct contradiction.
