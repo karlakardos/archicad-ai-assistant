@@ -17,12 +17,13 @@ from archicad_ai_assistant.archicad_connection import (
 )
 
 
-_WALL_PROPERTY_NAMES = ["General_3DLength"]
+_WALL_PROPERTY_NAMES = ["General_3DLength", "General_Thickness"]
 _MAX_WALLS = 500
 _COORDINATE_UNIT = "m"
 _LENGTH_REVIEW_TOLERANCE_MM = 0.000002
 _ANGLE_REVIEW_TOLERANCE_DEGREES = 0.00000002
 _CONNECTION_TOLERANCE_M = 0.000000003
+_WALL_END_CLOSE_THRESHOLD_MM = 600.0
 
 
 class TapirUnavailableError(RuntimeError):
@@ -116,6 +117,10 @@ def _point_segment_projection(
 ) -> tuple[float, tuple[float, float], float]:
     direction = (end[0] - start[0], end[1] - start[1])
     length_squared = direction[0] ** 2 + direction[1] ** 2
+    if length_squared == 0:
+        return 0.0, start, math.hypot(
+            point[0] - start[0], point[1] - start[1]
+        )
     parameter = (
         (point[0] - start[0]) * direction[0]
         + (point[1] - start[1]) * direction[1]
@@ -134,6 +139,528 @@ def _midpoint(
     second: tuple[float, float],
 ) -> tuple[float, float]:
     return ((first[0] + second[0]) / 2, (first[1] + second[1]) / 2)
+
+
+def _wall_body_base(element: dict[str, Any]) -> dict[str, Any]:
+    guid = element["guid"]
+    if element.get("geometry_type") != "Straight":
+        raise ValueError("unsupported_geometry_type")
+
+    start = _coordinate_xy(element["start_coordinate"], "start")
+    end = _coordinate_xy(element["end_coordinate"], "end")
+    direction = (end[0] - start[0], end[1] - start[1])
+    length = math.hypot(*direction)
+    if length == 0:
+        raise ValueError("zero_length_segment")
+
+    reference_line_location = element.get("reference_line_location")
+    supported_locations = {
+        "Outside",
+        "Center",
+        "Inside",
+        "CoreOutside",
+        "CoreCenter",
+        "CoreInside",
+    }
+    if reference_line_location not in supported_locations:
+        raise ValueError("missing_or_unsupported_reference_line_location")
+
+    offset_from_outside = element.get("offset_from_outside_m")
+    if (
+        isinstance(offset_from_outside, bool)
+        or not isinstance(offset_from_outside, (int, float))
+        or not math.isfinite(offset_from_outside)
+        or offset_from_outside < 0
+    ):
+        if reference_line_location == "Outside":
+            offset_from_outside = 0.0
+        else:
+            raise ValueError("missing_or_invalid_offset_from_outside")
+
+    wall_offset = element.get("wall_offset_m")
+    if (
+        isinstance(wall_offset, bool)
+        or not isinstance(wall_offset, (int, float))
+        or not math.isfinite(wall_offset)
+    ):
+        raise ValueError("missing_or_invalid_wall_offset")
+    if abs(wall_offset) > _CONNECTION_TOLERANCE_M:
+        raise ValueError("nonzero_base_line_offset")
+
+    begin_thickness = element.get("beg_thickness_m")
+    end_thickness = element.get("end_thickness_m")
+    thickness_values_valid = all(
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value > 0
+        for value in (begin_thickness, end_thickness)
+    )
+    if thickness_values_valid:
+        begin_thickness_m = float(begin_thickness)
+        end_thickness_m = float(end_thickness)
+        thickness_source = "Tapir begThickness/endThickness"
+    else:
+        general_thickness_mm = element.get("general_thickness_mm")
+        if (
+            isinstance(general_thickness_mm, bool)
+            or not isinstance(general_thickness_mm, (int, float))
+            or not math.isfinite(general_thickness_mm)
+            or general_thickness_mm <= 0
+        ):
+            raise ValueError("missing_or_invalid_wall_thickness")
+        begin_thickness_m = float(general_thickness_mm) / 1000
+        end_thickness_m = begin_thickness_m
+        thickness_source = "General_Thickness"
+
+    if (
+        reference_line_location != "Outside"
+        and abs(begin_thickness_m - end_thickness_m)
+        > _CONNECTION_TOLERANCE_M
+    ):
+        raise ValueError("tapered_wall_offset_from_outside_is_ambiguous")
+
+    minimum_thickness = min(begin_thickness_m, end_thickness_m)
+    if offset_from_outside > minimum_thickness + _CONNECTION_TOLERANCE_M:
+        raise ValueError("offset_from_outside_exceeds_wall_thickness")
+    if (
+        reference_line_location == "Outside"
+        and offset_from_outside > _CONNECTION_TOLERANCE_M
+    ):
+        raise ValueError("inconsistent_outside_reference_line_offset")
+
+    return {
+        "guid": guid,
+        "start": start,
+        "end": end,
+        "direction": direction,
+        "length": length,
+        "left_normal": (-direction[1] / length, direction[0] / length),
+        "offset_from_outside_m": float(offset_from_outside),
+        "begin_thickness_m": begin_thickness_m,
+        "end_thickness_m": end_thickness_m,
+        "thickness_source": thickness_source,
+        "reference_line_location": reference_line_location,
+        "general_thickness_mm": element.get("general_thickness_mm"),
+    }
+
+
+def _wall_body_footprint(base: dict[str, Any], flipped: bool) -> dict[str, Any]:
+    outside_sign = -1.0 if flipped else 1.0
+    outside_normal = (
+        base["left_normal"][0] * outside_sign,
+        base["left_normal"][1] * outside_sign,
+    )
+    offset = base["offset_from_outside_m"]
+    outside_start = (
+        base["start"][0] + outside_normal[0] * offset,
+        base["start"][1] + outside_normal[1] * offset,
+    )
+    outside_end = (
+        base["end"][0] + outside_normal[0] * offset,
+        base["end"][1] + outside_normal[1] * offset,
+    )
+    inside_start = (
+        outside_start[0] - outside_normal[0] * base["begin_thickness_m"],
+        outside_start[1] - outside_normal[1] * base["begin_thickness_m"],
+    )
+    inside_end = (
+        outside_end[0] - outside_normal[0] * base["end_thickness_m"],
+        outside_end[1] - outside_normal[1] * base["end_thickness_m"],
+    )
+
+    outside_side = (
+        "left_of_reference_line" if not flipped else "right_of_reference_line"
+    )
+    if offset <= _CONNECTION_TOLERANCE_M:
+        body_side = (
+            "right_of_reference_line"
+            if outside_side == "left_of_reference_line"
+            else "left_of_reference_line"
+        )
+    elif all(
+        abs(offset - thickness) <= _CONNECTION_TOLERANCE_M
+        for thickness in (
+            base["begin_thickness_m"],
+            base["end_thickness_m"],
+        )
+    ):
+        body_side = outside_side
+    else:
+        body_side = "both_sides_of_reference_line"
+
+    return {
+        **base,
+        "flipped": flipped,
+        "outside_side": outside_side,
+        "body_side": body_side,
+        "outside_start": outside_start,
+        "outside_end": outside_end,
+        "inside_start": inside_start,
+        "inside_end": inside_end,
+        "polygon": [outside_start, outside_end, inside_end, inside_start],
+    }
+
+
+def _point_in_polygon(
+    point: tuple[float, float],
+    polygon: list[tuple[float, float]],
+) -> bool:
+    inside = False
+    previous = polygon[-1]
+    for current in polygon:
+        if (current[1] > point[1]) != (previous[1] > point[1]):
+            crossing_x = (
+                (previous[0] - current[0])
+                * (point[1] - current[1])
+                / (previous[1] - current[1])
+                + current[0]
+            )
+            if point[0] < crossing_x:
+                inside = not inside
+        previous = current
+    return inside
+
+
+def _nearest_footprint_face(
+    point: tuple[float, float],
+    footprint: dict[str, Any],
+) -> dict[str, Any]:
+    edges = [
+        (
+            footprint["outside_start"],
+            footprint["outside_end"],
+            "outside_face",
+            lambda parameter: parameter,
+        ),
+        (
+            footprint["outside_end"],
+            footprint["inside_end"],
+            "end_face",
+            lambda _parameter: 1.0,
+        ),
+        (
+            footprint["inside_end"],
+            footprint["inside_start"],
+            "inside_face",
+            lambda parameter: 1.0 - parameter,
+        ),
+        (
+            footprint["inside_start"],
+            footprint["outside_start"],
+            "begin_face",
+            lambda _parameter: 0.0,
+        ),
+    ]
+    closest: dict[str, Any] | None = None
+    for start, end, face_name, station_for_parameter in edges:
+        parameter, projection, distance = _point_segment_projection(
+            point, start, end
+        )
+        clamped_parameter = min(1.0, max(0.0, parameter))
+        if closest is None or distance < closest["distance_m"]:
+            closest = {
+                "distance_m": distance,
+                "point": projection,
+                "face": face_name,
+                "station": station_for_parameter(clamped_parameter),
+            }
+    if closest is None:
+        raise RuntimeError("A wall footprint has no boundary faces.")
+    closest["inside_body"] = (
+        _point_in_polygon(point, footprint["polygon"])
+        and closest["distance_m"] > _CONNECTION_TOLERANCE_M
+    )
+    thickness_m = footprint["begin_thickness_m"] + closest["station"] * (
+        footprint["end_thickness_m"] - footprint["begin_thickness_m"]
+    )
+    closest["thickness_used_mm"] = meters_to_millimeters(thickness_m)
+    closest["distance_to_face_mm"] = meters_to_millimeters(
+        closest["distance_m"]
+    )
+    return closest
+
+
+def _endpoint_meets_reference_line(
+    point: tuple[float, float],
+    element: dict[str, Any],
+) -> bool:
+    if element.get("geometry_type") != "Straight":
+        return False
+    try:
+        start = _coordinate_xy(element["start_coordinate"], "start")
+        end = _coordinate_xy(element["end_coordinate"], "end")
+    except (KeyError, ValueError):
+        return False
+    if start == end:
+        return False
+    _, _, distance = _point_segment_projection(point, start, end)
+    return distance <= _CONNECTION_TOLERANCE_M
+
+
+def _reference_line_angle(
+    first: dict[str, Any],
+    second: dict[str, Any],
+    wall_guids: list[str],
+) -> dict[str, Any]:
+    first_start = _coordinate_xy(first["start_coordinate"], "start")
+    first_end = _coordinate_xy(first["end_coordinate"], "end")
+    second_start = _coordinate_xy(second["start_coordinate"], "start")
+    second_end = _coordinate_xy(second["end_coordinate"], "end")
+    first_direction = (
+        first_end[0] - first_start[0],
+        first_end[1] - first_start[1],
+    )
+    second_direction = (
+        second_end[0] - second_start[0],
+        second_end[1] - second_start[1],
+    )
+    cross = abs(
+        first_direction[0] * second_direction[1]
+        - first_direction[1] * second_direction[0]
+    )
+    dot = abs(
+        first_direction[0] * second_direction[0]
+        + first_direction[1] * second_direction[1]
+    )
+    return classify_integer_measurement(
+        math.degrees(math.atan2(cross, dot)),
+        _ANGLE_REVIEW_TOLERANCE_DEGREES,
+        "degrees",
+        wall_guids,
+        "reference_line_angle",
+    )
+
+
+def analyze_wall_endpoints(
+    elements: list[dict[str, Any]],
+    close_threshold_mm: float = _WALL_END_CLOSE_THRESHOLD_MM,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Check unmatched wall ends against finite footprints of other walls."""
+    if (
+        isinstance(close_threshold_mm, bool)
+        or not isinstance(close_threshold_mm, (int, float))
+        or not math.isfinite(close_threshold_mm)
+        or close_threshold_mm < 0
+    ):
+        raise ValueError("close_threshold_mm must be finite and non-negative.")
+
+    bodies: dict[str, dict[str, Any]] = {}
+    alternatives: dict[str, list[dict[str, Any]]] = {}
+    unsupported: list[dict[str, Any]] = []
+    body_summaries: list[dict[str, Any]] = []
+
+    for element in elements:
+        guid = element["guid"]
+        try:
+            base = _wall_body_base(element)
+        except (KeyError, ValueError) as exc:
+            unsupported.append({"wall_guids": [guid], "reason": str(exc)})
+            continue
+
+        flipped = element.get("flipped")
+        if isinstance(flipped, bool):
+            body = _wall_body_footprint(base, flipped)
+            bodies[guid] = body
+            body_summaries.append(
+                {
+                    "wall_guid": guid,
+                    "flipped": flipped,
+                    "reference_line_location": body[
+                        "reference_line_location"
+                    ],
+                    "outside_side": body["outside_side"],
+                    "body_side": body["body_side"],
+                    "thickness_at_begin_mm": meters_to_millimeters(
+                        body["begin_thickness_m"]
+                    ),
+                    "thickness_at_end_mm": meters_to_millimeters(
+                        body["end_thickness_m"]
+                    ),
+                    "outside_face_start_m": {
+                        "x": body["outside_start"][0],
+                        "y": body["outside_start"][1],
+                    },
+                    "outside_face_end_m": {
+                        "x": body["outside_end"][0],
+                        "y": body["outside_end"][1],
+                    },
+                    "inside_face_start_m": {
+                        "x": body["inside_start"][0],
+                        "y": body["inside_start"][1],
+                    },
+                    "inside_face_end_m": {
+                        "x": body["inside_end"][0],
+                        "y": body["inside_end"][1],
+                    },
+                }
+            )
+        else:
+            side_bodies = [
+                _wall_body_footprint(base, assumed_flipped)
+                for assumed_flipped in (False, True)
+            ]
+            alternatives[guid] = side_bodies
+            body_summaries.append(
+                {
+                    "wall_guid": guid,
+                    "flipped": None,
+                    "body_side": "unknown",
+                    "alternative_body_sides": [
+                        body["body_side"] for body in side_bodies
+                    ],
+                }
+            )
+            unsupported.append(
+                {
+                    "wall_guids": [guid],
+                    "reason": "wall_body_side_unknown",
+                    "side": "unknown",
+                }
+            )
+
+    findings: list[dict[str, Any]] = []
+    for source in elements:
+        if source.get("geometry_type") != "Straight":
+            continue
+        source_guid = source["guid"]
+        try:
+            source_start = _coordinate_xy(source["start_coordinate"], "start")
+            source_end = _coordinate_xy(source["end_coordinate"], "end")
+        except (KeyError, ValueError) as exc:
+            unsupported.append(
+                {"wall_guids": [source_guid], "reason": str(exc)}
+            )
+            continue
+        if source_start == source_end:
+            continue
+        for endpoint_name, coordinate_name in (
+            ("begin", "start_coordinate"),
+            ("end", "end_coordinate"),
+        ):
+            point = source_start if endpoint_name == "begin" else source_end
+            other_walls = [
+                target for target in elements if target["guid"] != source_guid
+            ]
+            if any(
+                _endpoint_meets_reference_line(point, target)
+                for target in other_walls
+            ):
+                continue
+
+            body_candidates: list[dict[str, Any]] = []
+            for target in other_walls:
+                target_guid = target["guid"]
+                if target_guid in alternatives:
+                    side_distances = []
+                    for body in alternatives[target_guid]:
+                        nearest = _nearest_footprint_face(point, body)
+                        side_distances.append(
+                            {
+                                "candidate_body_side": body["body_side"],
+                                "distance_to_face_mm": nearest[
+                                    "distance_to_face_mm"
+                                ],
+                                "nearest_face": nearest["face"],
+                                "point_relation": (
+                                    "inside"
+                                    if nearest["inside_body"]
+                                    else "outside_or_on_face"
+                                ),
+                            }
+                        )
+                    unsupported.append(
+                        {
+                            "wall_guids": sorted([source_guid, target_guid]),
+                            "source_endpoint": endpoint_name,
+                            "endpoint_coordinate_m": {
+                                "x": point[0],
+                                "y": point[1],
+                            },
+                            "reason": "wall_body_side_unknown",
+                            "side": "unknown",
+                            "alternative_face_distances": side_distances,
+                        }
+                    )
+                    continue
+                body = bodies.get(target_guid)
+                if body is None:
+                    unsupported.append(
+                        {
+                            "wall_guids": sorted([source_guid, target_guid]),
+                            "source_endpoint": endpoint_name,
+                            "reason": "target_wall_body_unsupported",
+                        }
+                    )
+                    continue
+                nearest = _nearest_footprint_face(point, body)
+                body_candidates.append(
+                    {
+                        "target": target,
+                        "body": body,
+                        "nearest": nearest,
+                    }
+                )
+
+            inside_candidates = [
+                candidate
+                for candidate in body_candidates
+                if candidate["nearest"]["inside_body"]
+            ]
+            if inside_candidates:
+                candidate = min(
+                    inside_candidates,
+                    key=lambda item: item["nearest"]["distance_m"],
+                )
+                reason = "reference line ends inside wall"
+            else:
+                close_candidates = [
+                    candidate
+                    for candidate in body_candidates
+                    if candidate["nearest"]["distance_to_face_mm"]
+                    < close_threshold_mm
+                ]
+                if not close_candidates:
+                    continue
+                candidate = min(
+                    close_candidates,
+                    key=lambda item: item["nearest"]["distance_m"],
+                )
+                reason = "wall end close to wall"
+
+            target = candidate["target"]
+            body = candidate["body"]
+            nearest = candidate["nearest"]
+            source_point = {"x": point[0], "y": point[1], "unit": _COORDINATE_UNIT}
+            target_guids = sorted([source_guid, target["guid"]])
+            finding = {
+                "source_wall_guid": source_guid,
+                "target_wall_guid": target["guid"],
+                "wall_guids": target_guids,
+                "source_endpoint": endpoint_name,
+                "endpoint_coordinate": source_point,
+                "reason": reason,
+                "distance_to_nearest_face_mm": nearest[
+                    "distance_to_face_mm"
+                ],
+                "nearest_face": nearest["face"],
+                "nearest_face_coordinate_m": {
+                    "x": nearest["point"][0],
+                    "y": nearest["point"][1],
+                },
+                "thickness_used_mm": nearest["thickness_used_mm"],
+                "thickness_source": body["thickness_source"],
+                "close_threshold_mm": float(close_threshold_mm),
+                "target_body_side": body["body_side"],
+                "status": "needs_review",
+            }
+            if nearest["inside_body"]:
+                angle = _reference_line_angle(source, target, target_guids)
+                angle["endpoint_coordinate"] = source_point
+                finding["reference_line_angle"] = angle
+            findings.append(finding)
+
+    return findings, unsupported, body_summaries
 
 
 def analyze_wall_junctions(
@@ -423,10 +950,17 @@ def retrieve_wall_geometry(
             "length_unit": "mm",
             "elements": [],
             "angles": [],
+            "wall_end_findings": [],
+            "wall_body_geometry": [],
             "unsupported_geometry": [],
             "junction_analysis": {
                 "status": "no_walls",
                 "positional_tolerance_m": _CONNECTION_TOLERANCE_M,
+            },
+            "wall_end_analysis": {
+                "status": "no_walls",
+                "positional_tolerance_m": _CONNECTION_TOLERANCE_M,
+                "close_threshold_mm": _WALL_END_CLOSE_THRESHOLD_MM,
             },
             "review_tolerances": {
                 "length_mm": _LENGTH_REVIEW_TOLERANCE_MM,
@@ -532,6 +1066,19 @@ def retrieve_wall_geometry(
             general_length_mm = None
             difference_mm = None
 
+        thickness_property = wall["properties"].get("General_Thickness", {})
+        thickness_status = thickness_property.get("status", "unavailable")
+        thickness_value = thickness_property.get("value")
+        if (
+            thickness_status == "normal"
+            and isinstance(thickness_value, (int, float))
+            and not isinstance(thickness_value, bool)
+            and math.isfinite(thickness_value)
+        ):
+            general_thickness_mm: float | None = float(thickness_value)
+        else:
+            general_thickness_mm = None
+
         display_id = detail.get("id")
         result_elements.append(
             {
@@ -543,7 +1090,19 @@ def retrieve_wall_geometry(
                 ),
                 "general_3d_length_status": general_length_status,
                 "general_3d_length_mm": general_length_mm,
+                "general_thickness_status": thickness_status,
+                "general_thickness_mm": general_thickness_mm,
                 "geometry_type": geometry_type,
+                "beg_thickness_m": wall_details.get("begThickness"),
+                "end_thickness_m": wall_details.get("endThickness"),
+                "reference_line_location": wall_details.get(
+                    "referenceLineLocation"
+                ),
+                "offset_from_outside_m": wall_details.get(
+                    "offsetFromOutside"
+                ),
+                "wall_offset_m": wall_details.get("offset"),
+                "flipped": wall_details.get("flipped"),
                 "height_m": float(height_m),
                 "height_mm": height_mm,
                 "start_coordinate": {
@@ -562,7 +1121,13 @@ def retrieve_wall_geometry(
             }
         )
 
-    angles, unsupported_geometry = analyze_wall_junctions(result_elements)
+    angles, junction_unsupported = analyze_wall_junctions(result_elements)
+    (
+        wall_end_findings,
+        wall_end_unsupported,
+        wall_body_geometry,
+    ) = analyze_wall_endpoints(result_elements)
+    unsupported_geometry = junction_unsupported + wall_end_unsupported
     return {
         "tapir_version": tapir_version,
         "coordinate_unit": _COORDINATE_UNIT,
@@ -575,6 +1140,7 @@ def retrieve_wall_geometry(
             "endpoint_reference_line_length",
             "wall_height",
             "interior_angle",
+            "wall_end_face_distance",
         ],
         "general_3d_length_classification": (
             "not assessed; retained for comparison"
@@ -590,17 +1156,32 @@ def retrieve_wall_geometry(
         "returned_wall_count": wall_data["returned_count"],
         "elements": result_elements,
         "angles": angles,
+        "wall_end_findings": wall_end_findings,
+        "wall_body_geometry": wall_body_geometry,
         "unsupported_geometry": unsupported_geometry,
         "junction_analysis": {
             "status": (
                 "completed_with_unsupported_geometry"
-                if unsupported_geometry
+                if junction_unsupported
                 else "completed"
             ),
             "positional_tolerance_m": _CONNECTION_TOLERANCE_M,
             "angle_method": (
                 "atan2(abs(cross), abs(dot)) for the smaller undirected "
                 "angle between segment directions"
+            ),
+        },
+        "wall_end_analysis": {
+            "status": (
+                "completed_with_unsupported_geometry"
+                if wall_end_unsupported
+                else "completed"
+            ),
+            "positional_tolerance_m": _CONNECTION_TOLERANCE_M,
+            "close_threshold_mm": _WALL_END_CLOSE_THRESHOLD_MM,
+            "threshold_comparison": "strictly less than",
+            "distance_method": (
+                "nearest boundary of the target wall's finite footprint"
             ),
         },
     }

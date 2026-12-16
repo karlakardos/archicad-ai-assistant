@@ -178,6 +178,35 @@ not duplicate findings. Disconnected walls produce no angle finding.
 Non-straight or degenerate segments and collinear overlaps are reported under
 `unsupported_geometry` rather than treated as successfully checked.
 
+Wall-end checks are independent of wall length, height, and junction-angle
+checks. An endpoint that meets another straight reference-line segment within
+the same `0.000000003 m` positional tolerance is treated as a normal junction
+and is not checked for wall-end proximity. Other endpoints are compared with
+the finite plan footprint of each supported wall, including its end faces;
+the calculation does not extend wall-face lines infinitely.
+
+The footprint uses Tapir's `begThickness` and `endThickness` in metres,
+`referenceLineLocation`, `offsetFromOutside` in metres, `flipped`, and `offset`.
+`General_Thickness` in millimetres is a fallback when Tapir's endpoint
+thicknesses are unavailable. The directed reference line and `flipped` value
+identify which side is outside; `offsetFromOutside` and thickness locate the
+two faces. The report's `wall_body_geometry` includes the reconstructed
+outside/body sides and face coordinates so they can be checked against
+Archicad. If the side is missing, both possible face distances are reported
+as alternatives with `side: unknown`; ambiguous or unsupported geometry is
+never treated as a successful check.
+
+An endpoint inside another wall's body, but not on its reference line, is
+reported as `needs_review` with reason `reference line ends inside wall`; the
+smaller angle between the two reference-line directions is included and
+classified with the existing integer-angle tolerance. An endpoint on a face
+or outside the body is reported as `wall end close to wall` only when its
+distance to that wall's nearest finite face is strictly less than the
+configurable default of `600 mm`. Exactly `600 mm` does not trigger proximity
+review. Findings include both wall GUIDs, the endpoint, nearest face and
+distance, thickness used, and threshold. The distance is a geometric
+proximity check, not a design tolerance.
+
 The [Tapir command schema](https://archicad-api.com/commands/element-2.md)
 defines wall endpoints as `details.begCoordinate` and `details.endCoordinate`,
 each with `x` and `y`. Coordinates use the Graphisoft JSON API's SI units
