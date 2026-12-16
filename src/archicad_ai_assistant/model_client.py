@@ -36,6 +36,15 @@ class LMStudioClient:
         response_format: dict[str, object] | None = None,
     ) -> str:
         """Return the assistant response for a single user prompt."""
+        content, _ = self.generate_with_metadata(prompt, response_format)
+        return content
+
+    def generate_with_metadata(
+        self,
+        prompt: str,
+        response_format: dict[str, object] | None = None,
+    ) -> tuple[str, str | None]:
+        """Return the assistant response and its completion finish reason."""
         if not prompt.strip():
             raise ValueError("prompt cannot be empty.")
 
@@ -60,7 +69,9 @@ class LMStudioClient:
             result = json.load(response)
 
         try:
-            content = result["choices"][0]["message"]["content"]
+            choice = result["choices"][0]
+            content = choice["message"]["content"]
+            finish_reason = choice.get("finish_reason")
         except (IndexError, KeyError, TypeError) as exc:
             raise RuntimeError(
                 "LM Studio returned an unexpected chat completion response."
@@ -71,4 +82,9 @@ class LMStudioClient:
                 "LM Studio returned a chat completion without text content."
             )
 
-        return content
+        if finish_reason is not None and not isinstance(finish_reason, str):
+            raise RuntimeError(
+                "LM Studio returned an invalid chat completion finish reason."
+            )
+
+        return content, finish_reason

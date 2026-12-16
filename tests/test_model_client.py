@@ -69,6 +69,25 @@ class LMStudioClientTests(unittest.TestCase):
         request = mock_urlopen.call_args.args[0]
         self.assertEqual(json.loads(request.data)["max_tokens"], 256)
 
+    def test_generate_with_metadata_returns_finish_reason(self) -> None:
+        response_body = {
+            "choices": [
+                {
+                    "message": {"content": "Partial response."},
+                    "finish_reason": "length",
+                }
+            ]
+        }
+        client = LMStudioClient()
+
+        with patch(
+            "archicad_ai_assistant.model_client.urlopen",
+            return_value=BytesIO(json.dumps(response_body).encode("utf-8")),
+        ):
+            result = client.generate_with_metadata("Test prompt.")
+
+        self.assertEqual(result, ("Partial response.", "length"))
+
     def test_generate_includes_optional_response_format(self) -> None:
         response_body = {"choices": [{"message": {"content": "{}"}}]}
         response_format = {

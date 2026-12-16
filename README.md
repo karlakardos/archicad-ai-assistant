@@ -231,3 +231,30 @@ directory:
 
 4. Compare the reported endpoint coordinates and lengths with the wall
    information displayed in Archicad.
+
+## First local wall-end explanation experiment
+
+This separate read-only script retrieves the current wall geometry again and
+will send data to the existing local LM Studio/Qwen client only when the two
+confirmed wall-end cases are present: SW - 012 stopping short of the bottom
+wall, and SW - 013 ending inside SW - 005. Python generates deterministic
+finding IDs and supplies the source measurements, units, threshold, display
+IDs, GUIDs, and `needs_review` status. Qwen is asked only to explain those
+findings in simple language and suggest a focused visual check; it does not
+detect or classify geometry.
+
+The script validates the response schema and requires an exact match between
+input and returned finding IDs. The raw response and validation result are
+reported separately. Python joins validated text to the unchanged source
+findings, so measurements and GUIDs in the joined result remain the Python
+values. Invalid JSON, missing/duplicate/unknown IDs, or extra explanations
+are rejected and are not joined to source findings.
+
+With the intended project open in Archicad, close blocking dialogs and save
+manually, then run from the repository root in the VS Code terminal:
+
+```bash
+PYTHONPATH=src python3 -m archicad_ai_assistant.wall_end_explanation
+```
+
+The script does not add an MCP tool, modify the model, or save the project.
