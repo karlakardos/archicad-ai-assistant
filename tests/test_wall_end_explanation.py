@@ -1,4 +1,5 @@
 import json
+import math
 import unittest
 from typing import Any
 
@@ -6,6 +7,7 @@ from archicad_ai_assistant.wall_end_explanation import (
     EXPLANATION_RESPONSE_FORMAT,
     _finding_id,
     explain_wall_end_findings,
+    repeat_wall_end_explanations,
 )
 
 
@@ -15,8 +17,120 @@ _SW013_GUID = "05596ea4-1d52-a64a-a29a-1f5a5e61f424"
 _SW005_GUID = "1fb3571b-0892-5a4e-b772-8e1cbdc498d3"
 
 
+def _set_inside_wall_geometry(
+    report: dict[str, Any],
+    angle_degrees: float = 90.0,
+    reference_line_on_entry_face: bool = True,
+) -> None:
+    angle = math.radians(angle_degrees)
+    direction = (math.cos(angle), math.sin(angle))
+    right_normal = (direction[1], -direction[0])
+    entry_center = (8.717451536, 11.898422638)
+    outside_center = (
+        entry_center[0] + right_normal[0] * 0.3,
+        entry_center[1] + right_normal[1] * 0.3,
+    )
+    face_half_length = 1.5
+
+    def endpoints(center: tuple[float, float]) -> tuple[dict[str, float], dict[str, float]]:
+        return (
+            {
+                "x": center[0] - direction[0] * face_half_length,
+                "y": center[1] - direction[1] * face_half_length,
+            },
+            {
+                "x": center[0] + direction[0] * face_half_length,
+                "y": center[1] + direction[1] * face_half_length,
+            },
+        )
+
+    entry_start, entry_end = endpoints(entry_center)
+    outside_start, outside_end = endpoints(outside_center)
+    endpoint = (
+        entry_center[0] + right_normal[0] * 0.2,
+        entry_center[1] + right_normal[1] * 0.2,
+    )
+    source_direction = (
+        math.cos(math.radians(80)) * direction[0]
+        + math.sin(math.radians(80)) * right_normal[0],
+        math.cos(math.radians(80)) * direction[1]
+        + math.sin(math.radians(80)) * right_normal[1],
+    )
+    other_endpoint = (
+        endpoint[0] - source_direction[0],
+        endpoint[1] - source_direction[1],
+    )
+    far_normalized = (
+        "outside_face" if reference_line_on_entry_face else "inside_face"
+    )
+    far_direction = 1 if far_normalized == "outside_face" else -1
+    nearest_coordinate = {
+        "x": endpoint[0] + right_normal[0] * 0.1 * far_direction,
+        "y": endpoint[1] + right_normal[1] * 0.1 * far_direction,
+    }
+
+    elements = {
+        element["guid"]: element for element in report["elements"]
+    }
+    source_element = elements[_SW013_GUID]
+    source_element["start_coordinate"] = {
+        "x": endpoint[0],
+        "y": endpoint[1],
+        "unit": "m",
+    }
+    source_element["end_coordinate"] = {
+        "x": other_endpoint[0],
+        "y": other_endpoint[1],
+        "unit": "m",
+    }
+    target_start, target_end = (
+        (entry_start, entry_end)
+        if reference_line_on_entry_face
+        else (outside_start, outside_end)
+    )
+    target_element = elements[_SW005_GUID]
+    target_element["start_coordinate"] = {**target_start, "unit": "m"}
+    target_element["end_coordinate"] = {**target_end, "unit": "m"}
+
+    finding = next(
+        item
+        for item in report["wall_end_findings"]
+        if item["source_wall_guid"] == _SW013_GUID
+    )
+    finding["endpoint_coordinate"] = {
+        "x": endpoint[0],
+        "y": endpoint[1],
+        "unit": "m",
+    }
+    finding["nearest_face"] = far_normalized
+    finding["nearest_face_coordinate_m"] = nearest_coordinate
+    finding["distance_to_nearest_face_mm"] = 100.0
+    finding["target_body_side"] = (
+        "right_of_reference_line"
+        if reference_line_on_entry_face
+        else "left_of_reference_line"
+    )
+
+    report["wall_body_geometry"] = [
+        {
+            "wall_guid": _SW005_GUID,
+            "reference_line_location": (
+                "Inside" if reference_line_on_entry_face else "Outside"
+            ),
+            "outside_side": "right_of_reference_line",
+            "body_side": finding["target_body_side"],
+            "thickness_at_begin_mm": 300.0,
+            "thickness_at_end_mm": 300.0,
+            "outside_face_start_m": outside_start,
+            "outside_face_end_m": outside_end,
+            "inside_face_start_m": entry_start,
+            "inside_face_end_m": entry_end,
+        }
+    ]
+
+
 def _geometry_report() -> dict[str, Any]:
-    return {
+    report = {
         "tapir_version": "3.0.0",
         "elements": [
             {"guid": _SW012_GUID, "element_id": "SW - 012"},
@@ -81,6 +195,8 @@ def _geometry_report() -> dict[str, Any]:
             },
         ],
     }
+    _set_inside_wall_geometry(report)
+    return report
 
 
 class FakeModelClient:
@@ -121,15 +237,25 @@ class WallEndExplanationTests(unittest.TestCase):
         self.findings = self.geometry_report["wall_end_findings"]
         self.ids = [_finding_id(finding) for finding in self.findings]
 
-    def _entries(self, finding_ids: list[str] | None = None) -> list[dict[str, str]]:
-        ids = self.ids if finding_ids is None else finding_ids
+    def _entries(
+        self,
+        finding_ids: list[str] | None = None,
+        report: dict[str, Any] | None = None,
+    ) -> list[dict[str, str]]:
+        report = self.geometry_report if report is None else report
+        findings = report["wall_end_findings"]
+        ids = (
+            [_finding_id(finding) for finding in findings]
+            if finding_ids is None
+            else finding_ids
+        )
         entries = []
         sources_by_id = {
-            _finding_id(finding): finding for finding in self.findings
+            _finding_id(finding): finding for finding in findings
         }
         elements_by_guid = {
             element["guid"]: element
-            for element in self.geometry_report["elements"]
+            for element in report["elements"]
         }
         for finding_id in ids:
             source = sources_by_id.get(finding_id)
@@ -142,18 +268,27 @@ class WallEndExplanationTests(unittest.TestCase):
                 continue
             source_id = elements_by_guid[source["source_wall_guid"]]["element_id"]
             target_id = elements_by_guid[source["target_wall_guid"]]["element_id"]
+            if source["reason"] == "reference line ends inside wall":
+                explanation = (
+                    "This endpoint needs review. Penetration depth: 200 mm; "
+                    "wall thickness: 300 mm."
+                )
+                target_face = "entry face"
+            else:
+                explanation = (
+                    "Python marked this for review. "
+                    f"Distance to face: "
+                    f"{source['distance_to_nearest_face_mm']} mm; "
+                    f"wall thickness: {source['thickness_used_mm']} mm; "
+                    f"threshold: {source['close_threshold_mm']} mm."
+                )
+                target_face = "nearest face"
             entries.append(
                 {
-                    "explanation": (
-                        "Python marked this for review. "
-                        f"Distance to face: "
-                        f"{source['distance_to_nearest_face_mm']} mm; "
-                        f"wall thickness: {source['thickness_used_mm']} mm; "
-                        f"threshold: {source['close_threshold_mm']} mm."
-                    ),
+                    "explanation": explanation,
                     "architect_check": (
                         f"In Archicad, inspect the {source['source_endpoint']} "
-                        f"endpoint of {source_id} against the nearest face of "
+                        f"endpoint of {source_id} against the {target_face} of "
                         f"{target_id}."
                     ),
                 }
@@ -215,27 +350,44 @@ class WallEndExplanationTests(unittest.TestCase):
             ]["items"]["properties"],
         )
         for prompt_index, prompt in enumerate(model.prompts):
-            self.assertIn('"threshold": {"value": 600, "unit": "mm"}', prompt)
             self.assertIn("350 mm", prompt)
             self.assertIn("450 mm", prompt)
             self.assertNotIn("reference_line_angle", prompt)
             current_finding = json.loads(
                 prompt.rsplit("Current finding data:\n", 1)[1]
             )
-            self.assertEqual(
-                set(current_finding),
-                {
-                    "finding_type",
-                    "review_basis",
-                    "source_wall_name",
-                    "target_wall_name",
-                    "endpoint",
-                    "nearest_face",
-                    "distance_to_nearest_face",
-                    "wall_thickness",
-                    "threshold",
-                },
-            )
+            if prompt_index == 0:
+                self.assertIn('"threshold": {"value": 600, "unit": "mm"}', prompt)
+                self.assertEqual(
+                    set(current_finding),
+                    {
+                        "finding_type",
+                        "review_basis",
+                        "source_wall_name",
+                        "target_wall_name",
+                        "endpoint",
+                        "nearest_face",
+                        "distance_to_nearest_face",
+                        "wall_thickness",
+                        "threshold",
+                    },
+                )
+            else:
+                self.assertNotIn("threshold", current_finding)
+                self.assertNotIn("600", json.dumps(current_finding))
+                self.assertEqual(
+                    set(current_finding),
+                    {
+                        "finding_type",
+                        "review_basis",
+                        "source_wall_name",
+                        "target_wall_name",
+                        "endpoint",
+                        "entry_face",
+                        "penetration_depth",
+                        "wall_thickness",
+                    },
+                )
             self.assertNotIn(_SW012_GUID, prompt)
             self.assertNotIn(_BOTTOM_WALL_GUID, prompt)
             self.assertNotIn(_SW013_GUID, prompt)
@@ -248,6 +400,25 @@ class WallEndExplanationTests(unittest.TestCase):
             self.assertEqual(attempt["finish_reason"], "stop")
         self.assertIn("accepted", logs.output[-1].lower())
         self.assertIn("finish_reason=stop", logs.output[-1])
+        self.assertEqual(
+            result["finding_results"][1]["python_measurements"],
+            {
+                "definition": (
+                    "Perpendicular distance from the source wall endpoint to "
+                    "the target wall face on the side of the source wall's "
+                    "other endpoint."
+                ),
+                "entry_face": "inside_face",
+                "far_face": "outside_face",
+                "penetration_depth_mm": 200.0,
+                "wall_thickness_mm": 300.0,
+                "remaining_to_far_face_mm": 100.0,
+            },
+        )
+        self.assertEqual(
+            result["penetration_depth_definition"],
+            result["finding_results"][1]["python_measurements"]["definition"],
+        )
 
     def test_malformed_json_is_rejected(self) -> None:
         result = self._run_response("{not valid JSON")
@@ -258,8 +429,9 @@ class WallEndExplanationTests(unittest.TestCase):
             [item["attempts_needed"] for item in result["finding_results"]],
             [3, 3],
         )
-        self.assertTrue(
-            all(item["status"] == "rejected" for item in result["finding_results"])
+        self.assertEqual(
+            [item["status"] for item in result["finding_results"]],
+            ["rejected", "rejected"],
         )
         self.assertEqual(result["python_joined_findings"], [])
 
@@ -277,6 +449,105 @@ class WallEndExplanationTests(unittest.TestCase):
                 for attempt in finding["attempts"]
             )
         )
+
+    def test_inside_wall_rejects_threshold_word(self) -> None:
+        report = _geometry_report()
+        inside_entry = self._entries([self.ids[1]], report)[0]
+        inside_entry["explanation"] += " The threshold is not relevant."
+        model = FakeModelClient(
+            [
+                json.dumps({"explanations": self._entries([self.ids[0]], report)}),
+                json.dumps({"explanations": [inside_entry]}),
+            ]
+        )
+
+        result = explain_wall_end_findings(report, model)
+        inside_result = result["finding_results"][1]
+
+        self.assertEqual(inside_result["status"], "rejected")
+        self.assertTrue(
+            all(
+                "close-threshold information" in attempt["reason"]
+                for attempt in inside_result["attempts"]
+            )
+        )
+
+    def test_inside_wall_rejects_threshold_value_600(self) -> None:
+        report = _geometry_report()
+        inside_entry = self._entries([self.ids[1]], report)[0]
+        inside_entry["explanation"] += " The value is 600 mm."
+        model = FakeModelClient(
+            [
+                json.dumps({"explanations": self._entries([self.ids[0]], report)}),
+                json.dumps({"explanations": [inside_entry]}),
+            ]
+        )
+
+        result = explain_wall_end_findings(report, model)
+        inside_result = result["finding_results"][1]
+
+        self.assertEqual(inside_result["status"], "rejected")
+        self.assertTrue(
+            all(
+                "prohibited close-threshold value" in attempt["reason"]
+                for attempt in inside_result["attempts"]
+            )
+        )
+
+    def test_penetration_is_invariant_to_reference_line_side(self) -> None:
+        for reference_line_on_entry_face in (True, False):
+            with self.subTest(reference_line_on_entry_face=reference_line_on_entry_face):
+                report = _geometry_report()
+                _set_inside_wall_geometry(
+                    report,
+                    reference_line_on_entry_face=reference_line_on_entry_face,
+                )
+                entries = self._entries(report=report)
+                result = explain_wall_end_findings(
+                    report,
+                    FakeModelClient(
+                        [
+                            json.dumps({"explanations": [entries[0]]}),
+                            json.dumps({"explanations": [entries[1]]}),
+                        ]
+                    ),
+                )
+
+                inside_result = result["finding_results"][1]
+                self.assertEqual(
+                    inside_result["qwen_input"]["penetration_depth"]["value"],
+                    200,
+                )
+                self.assertEqual(
+                    inside_result["qwen_input"]["wall_thickness"]["value"],
+                    300,
+                )
+                self.assertNotIn("threshold", inside_result["qwen_input"])
+                self.assertEqual(
+                    inside_result["python_measurements"][
+                        "remaining_to_far_face_mm"
+                    ],
+                    100.0,
+                )
+
+    def test_penetration_is_perpendicular_at_80_degrees(self) -> None:
+        report = _geometry_report()
+        _set_inside_wall_geometry(report, angle_degrees=80)
+        entries = self._entries(report=report)
+        result = explain_wall_end_findings(
+            report,
+            FakeModelClient(
+                [
+                    json.dumps({"explanations": [entries[0]]}),
+                    json.dumps({"explanations": [entries[1]]}),
+                ]
+            ),
+        )
+
+        measurements = result["finding_results"][1]["python_measurements"]
+        self.assertAlmostEqual(measurements["penetration_depth_mm"], 200.0)
+        self.assertAlmostEqual(measurements["wall_thickness_mm"], 300.0)
+        self.assertAlmostEqual(measurements["remaining_to_far_face_mm"], 100.0)
 
     def test_multiple_explanations_are_rejected_by_schema(self) -> None:
         entries = self._entries([self.ids[0], self.ids[0]])
@@ -325,10 +596,6 @@ class WallEndExplanationTests(unittest.TestCase):
         self.assertEqual(
             first_result["qwen_input"]["distance_to_nearest_face"]["value"],
             200,
-        )
-        self.assertEqual(
-            result["source_findings"][0]["distance_to_nearest_face_mm"],
-            199.9999999999993,
         )
         self.assertEqual(
             result["source_findings"][0]["distance_to_nearest_face_mm"],
@@ -385,8 +652,9 @@ class WallEndExplanationTests(unittest.TestCase):
                 for detail in [attempt["reason"]]
             )
         )
-        self.assertTrue(
-            all(item["status"] == "rejected" for item in result["finding_results"])
+        self.assertEqual(
+            [item["status"] for item in result["finding_results"]],
+            ["rejected", "rejected"],
         )
         self.assertTrue(all("rejected" in log.lower() for log in logs.output))
 
@@ -414,8 +682,9 @@ class WallEndExplanationTests(unittest.TestCase):
                 for detail in [attempt["reason"]]
             )
         )
-        self.assertTrue(
-            all(item["status"] == "rejected" for item in result["finding_results"])
+        self.assertEqual(
+            [item["status"] for item in result["finding_results"]],
+            ["rejected", "accepted"],
         )
 
     def test_retry_includes_previous_rejection_reason(self) -> None:
@@ -447,6 +716,64 @@ class WallEndExplanationTests(unittest.TestCase):
         self.assertEqual(
             result["finding_results"][0]["attempts"][1]["finish_reason"],
             "stop",
+        )
+
+    def test_repeat_summary_counts_runs_rejections_and_finish_reasons(self) -> None:
+        report = _geometry_report()
+        entries = self._entries(report=report)
+        invalid_inside = dict(entries[1])
+        invalid_inside["explanation"] += " This uses threshold 600 mm."
+        model = FakeModelClient(
+            [
+                json.dumps({"explanations": [entries[0]]}),
+                json.dumps({"explanations": [invalid_inside]}),
+                json.dumps({"explanations": [invalid_inside]}),
+                json.dumps({"explanations": [invalid_inside]}),
+                json.dumps({"explanations": [entries[0]]}),
+                json.dumps({"explanations": [entries[1]]}),
+            ],
+            ["stop", "length", "length", "length", "stop", "stop"],
+        )
+
+        result = repeat_wall_end_explanations(report, model, repeat_count=2)
+
+        close_summary, inside_summary = result["finding_results"]
+        self.assertEqual(
+            (close_summary["accepted_count"], close_summary["rejected_count"]),
+            (2, 0),
+        )
+        self.assertEqual(
+            (inside_summary["accepted_count"], inside_summary["rejected_count"]),
+            (1, 1),
+        )
+        self.assertEqual(len(inside_summary["rejection_reasons"]), 3)
+        self.assertEqual(
+            [
+                item["value"]
+                for item in inside_summary["finish_reason_values"]
+            ],
+            ["length", "length", "length", "stop"],
+        )
+        self.assertEqual(result["repeat_count"], 2)
+
+    def test_repeat_default_is_five_runs(self) -> None:
+        report = _geometry_report()
+        entries = self._entries(report=report)
+        valid_responses = [
+            json.dumps({"explanations": [entries[0]]}),
+            json.dumps({"explanations": [entries[1]]}),
+        ] * 5
+
+        result = repeat_wall_end_explanations(
+            report,
+            FakeModelClient(valid_responses),
+        )
+
+        self.assertEqual(result["repeat_count"], 5)
+        self.assertEqual(len(result["finding_results"][0]["finish_reason_values"]), 5)
+        self.assertEqual(
+            [item["accepted_count"] for item in result["finding_results"]],
+            [5, 5],
         )
 
     def test_unverified_source_findings_are_not_sent_to_model(self) -> None:
