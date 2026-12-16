@@ -158,7 +158,25 @@ The geometry check reads each wall's `General_3DLength` through the existing
 Archicad connection and reads `details.begCoordinate` and
 `details.endCoordinate` through Tapir's `GetDetailsOfElements` command. It
 reports the endpoint coordinates in metres, the 2D Euclidean distance in
-millimetres, and the difference from `General_3DLength`.
+millimetres, and the difference from `General_3DLength`. It also reads Tapir's
+wall `height` in metres and reports its millimetre conversion.
+
+The read-only review checks classify the endpoint-based reference-line length
+and wall height as `needs_review` only when their distance from the nearest
+integer exceeds `0.000002 mm`. Connected-wall interior angles are calculated
+independently from the endpoints and use a `0.00000002°` numerical tolerance.
+Each check reports the original measurement, its fractional distance from the
+nearest integer, tolerance, unit, and relevant wall GUIDs. `General_3DLength`
+is retained for comparison but is not classified. This is an integer-only
+rule: it does not assess design intent or use deviation from 90 degrees.
+Interior angles are checked locally between straight wall segments. Endpoint
+joins, endpoint-on-segment T-junctions, and interior crossings are recognized
+within a separate 0.000000003 m positional tolerance. This tolerance is only
+for recognizing connections; it is not a design tolerance. Angles use the
+smaller undirected angle between each wall pair, so supplementary angles are
+not duplicate findings. Disconnected walls produce no angle finding.
+Non-straight or degenerate segments and collinear overlaps are reported under
+`unsupported_geometry` rather than treated as successfully checked.
 
 The [Tapir command schema](https://archicad-api.com/commands/element-2.md)
 defines wall endpoints as `details.begCoordinate` and `details.endCoordinate`,
