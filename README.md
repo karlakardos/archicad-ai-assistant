@@ -106,6 +106,9 @@ the JSON API enabled before calling the tools.
   plan and returns its element count.
 - `list_archicad_elements`: returns current-plan element GUIDs and types. The
   default limit is 100; the maximum is 500.
+- `inventory_archicad_elements`: returns the source values, Qwen's raw
+  completion, its parsed parameter list, and whether the model output matched
+  the source data.
 - `analyze_archicad_elements`: reads element IDs, types, layer names, and
   dimensions, then asks the local model for evidence-backed potential
   inconsistencies. The default limit is 100; the maximum is 500.
@@ -113,6 +116,13 @@ the JSON API enabled before calling the tools.
 All tools use only local MCP stdio and the local Archicad connection. The
 analysis tool also requires the LM Studio local server to be running. There
 are no drawing or modification tools.
+
+The inventory tool is intentionally descriptive: it asks Qwen to transcribe
+element IDs, types, layer names, and dimensions without judging them. Its
+`qwen_raw_response` is the assistant message content returned by LM Studio;
+`qwen_parsed_output` is that response parsed against a strict schema.
+`archicad_source` is returned separately, and `validation.source_match`
+reports differences without rewriting Qwen's response.
 
 ## Read Archicad element properties from Python
 
@@ -130,7 +140,9 @@ print(result)
 ```
 
 The result includes element GUIDs, element types, and each property's type,
-availability status, and value. Archicad length property values are in metres.
+availability status, unit, and value. Length property values are converted
+from Archicad's metres to millimetres without rounding; non-length values are
+unchanged.
 This method is read-only. The `analyze_archicad_elements` MCP tool reuses this
 reader for `General_ElementID`, `ModelView_LayerName`, `General_Height`,
 `General_Width`, and `General_Thickness`, then sends the structured records to
@@ -139,3 +151,36 @@ and GUIDs, explanation, and the exact property values used as evidence.
 Unavailable values remain unavailable; they are not treated as zero. Layer or
 dimension differences are reported as potential issues unless the supplied
 data establishes a direct contradiction.
+
+## Read-only Tapir wall geometry check
+
+The geometry check reads each wall's `General_3DLength` through the existing
+Archicad connection and reads `details.begCoordinate` and
+`details.endCoordinate` through Tapir's `GetDetailsOfElements` command. It
+reports the endpoint coordinates in metres, the 2D Euclidean distance in
+millimetres, and the difference from `General_3DLength`.
+
+The [Tapir command schema](https://archicad-api.com/commands/element-2.md)
+defines wall endpoints as `details.begCoordinate` and `details.endCoordinate`,
+each with `x` and `y`. Coordinates use the Graphisoft JSON API's SI units
+(metres), not the project display units, as documented in the
+[Graphisoft JSON Interface documentation](https://archicadapi.graphisoft.com/JSONInterfaceDocumentation/).
+The script explicitly multiplies the calculated metre distance by 1000 to
+report millimetres. It first calls Tapir's
+`GetAddOnVersion`; if Tapir is not registered in the connected Archicad
+instance, it stops with a diagnostic. The script makes no model changes and
+does not save the project.
+
+From the VS Code integrated terminal, with the repository as the working
+directory:
+
+1. Open the intended project in Archicad and close any blocking dialogs.
+2. Save the project manually.
+3. Run:
+
+   ```bash
+   PYTHONPATH=src python3 -m archicad_ai_assistant.wall_geometry
+   ```
+
+4. Compare the reported endpoint coordinates and lengths with the wall
+   information displayed in Archicad.

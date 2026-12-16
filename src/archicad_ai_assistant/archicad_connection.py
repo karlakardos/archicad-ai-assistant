@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -99,11 +100,18 @@ class ArchicadConnection:
         }
 
     def get_element_properties(
-        self, property_names: list[str], limit: int = 100
+        self,
+        property_names: list[str],
+        limit: int = 100,
+        element_type: str | None = None,
     ) -> dict[str, Any]:
-        """Read named built-in properties for current-plan elements."""
+        """Read named properties, converting length values from metres to mm."""
         if not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500.")
+        if element_type is not None and (
+            not isinstance(element_type, str) or not element_type.strip()
+        ):
+            raise ValueError("element_type must be a non-empty string when provided.")
         if not property_names:
             raise ValueError("property_names must contain at least one name.")
         if any(not isinstance(name, str) or not name.strip() for name in property_names):
@@ -114,8 +122,20 @@ class ArchicadConnection:
         connection = self._get_connection()
         commands = connection.commands
         elements = commands.GetAllElements()
-        selected_elements = elements[:limit]
-        element_types = _get_element_type_names(commands, selected_elements)
+        if element_type is None:
+            total_count = len(elements)
+            selected_elements = elements[:limit]
+            selected_types = _get_element_type_names(commands, selected_elements)
+        else:
+            all_types = _get_element_type_names(commands, elements)
+            matching_elements = [
+                element
+                for element, actual_type in zip(elements, all_types, strict=True)
+                if actual_type == element_type
+            ]
+            total_count = len(matching_elements)
+            selected_elements = matching_elements[:limit]
+            selected_types = [element_type] * len(selected_elements)
 
         property_id_results = commands.GetPropertyIds(
             [
@@ -154,8 +174,8 @@ class ArchicadConnection:
             )
 
         results: list[dict[str, Any]] = []
-        for element, element_type, property_result in zip(
-            selected_elements, element_types, property_results, strict=True
+        for element, actual_type, property_result in zip(
+            selected_elements, selected_types, property_results, strict=True
         ):
             property_values = getattr(property_result, "propertyValues", None)
             if property_values is None:
@@ -201,9 +221,23 @@ class ArchicadConnection:
                     if property_value.status == "normal"
                     else None
                 )
+                unit = "mm" if property_value.type == "length" else None
+                if (
+                    property_value.type == "length"
+                    and property_value.status == "normal"
+                ):
+                    if isinstance(value, bool) or not isinstance(
+                        value, (int, float)
+                    ):
+                        raise RuntimeError(
+                            f"Archicad returned a non-numeric value for length "
+                            f"property {name!r}."
+                        )
+                    value = float(Decimal(str(value)) * 1000)
                 properties[name] = {
                     "type": property_value.type,
                     "status": property_value.status,
+                    "unit": unit,
                     "value": value,
                 }
 
@@ -213,14 +247,34 @@ class ArchicadConnection:
             results.append(
                 {
                     "guid": str(guid),
-                    "type": element_type,
+                    "type": actual_type,
                     "properties": properties,
                 }
             )
 
         return {
-            "total_count": len(elements),
+            "total_count": total_count,
             "returned_count": len(results),
-            "truncated": len(elements) > len(results),
+            "truncated": total_count > len(results),
             "elements": results,
         }
+
+    def execute_tapir_command(
+        self,
+        command_name: str,
+        parameters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a Tapir command through Graphisoft's JSON API."""
+        if not isinstance(command_name, str) or not command_name.strip():
+            raise ValueError("command_name must be a non-empty string.")
+
+        connection = self._get_connection()
+        response = connection.commands.ExecuteAddOnCommand(
+            connection.types.AddOnCommandId("TapirCommand", command_name),
+            parameters,
+        )
+        if not isinstance(response, dict):
+            raise RuntimeError(
+                f"Tapir command {command_name!r} returned an invalid response."
+            )
+        return response

@@ -5,13 +5,15 @@ from typing import Any
 from archicad_ai_assistant.element_analysis import (
     ANALYSIS_PROPERTY_NAMES,
     analyze_elements,
+    inventory_elements,
 )
 
 
 def property_value(
     value_type: str, status: str, value: object = None
 ) -> dict[str, Any]:
-    return {"type": value_type, "status": status, "value": value}
+    unit = "mm" if value_type == "length" else None
+    return {"type": value_type, "status": status, "unit": unit, "value": value}
 
 
 def element(
@@ -28,10 +30,12 @@ def element(
         "properties": {
             "General_ElementID": property_value("string", "normal", element_id),
             "ModelView_LayerName": property_value("string", "normal", layer),
-            "General_Height": property_value("length", "normal", 3.0),
-            "General_Width": property_value("length", "normal", 0.3),
+            "General_Height": property_value("length", "normal", 3000.0),
+            "General_Width": property_value("length", "normal", 300.0),
             "General_Thickness": property_value(
-                "length", thickness_status, thickness
+                "length",
+                thickness_status,
+                None if thickness is None else thickness * 1000,
             ),
         },
     }
@@ -54,6 +58,7 @@ class FakeArchicad:
 class FakeModelClient:
     def __init__(self, response: dict[str, Any]) -> None:
         self.response = response
+        self.raw_response = json.dumps(response)
         self.prompt: str | None = None
         self.response_format: dict[str, object] | None = None
 
@@ -64,7 +69,7 @@ class FakeModelClient:
     ) -> str:
         self.prompt = prompt
         self.response_format = response_format
-        return json.dumps(self.response)
+        return self.raw_response
 
 
 class ElementAnalysisTests(unittest.TestCase):
@@ -110,12 +115,14 @@ class ElementAnalysisTests(unittest.TestCase):
                                 "element_ref": "E1",
                                 "property_name": "ModelView_LayerName",
                                 "status": "normal",
+                                "unit": None,
                                 "value": "Structural - Bearing",
                             },
                             {
                                 "element_ref": "E2",
                                 "property_name": "ModelView_LayerName",
                                 "status": "normal",
+                                "unit": None,
                                 "value": "Interior - Furniture ",
                             },
                         ],
@@ -181,6 +188,7 @@ class ElementAnalysisTests(unittest.TestCase):
                                 "element_ref": "E1",
                                 "property_name": "General_Thickness",
                                 "status": "normal",
+                                "unit": "mm",
                                 "value": 999,
                             }
                         ],
@@ -207,6 +215,7 @@ class ElementAnalysisTests(unittest.TestCase):
                                 "element_ref": "E3",
                                 "property_name": "ModelView_LayerName",
                                 "status": "normal",
+                                "unit": None,
                                 "value": "Unknown",
                             }
                         ],
@@ -233,6 +242,94 @@ class ElementAnalysisTests(unittest.TestCase):
 
         self.assertEqual(result["findings"], [])
         self.assertIsNone(model.prompt)
+
+    def test_inventory_returns_raw_qwen_response_and_validated_list(self) -> None:
+        archicad = FakeArchicad(self.source_data)
+        model = FakeModelClient(
+            {
+                "elements": [
+                    {
+                        "element_ref": "E1",
+                        "element_id": "SW - 001",
+                        "element_type": "Wall",
+                        "properties": self.source_data["elements"][0]["properties"],
+                    },
+                    {
+                        "element_ref": "E2",
+                        "element_id": "FU - 001",
+                        "element_type": "Object",
+                        "properties": self.source_data["elements"][1]["properties"],
+                    },
+                ]
+            }
+        )
+
+        result = inventory_elements(archicad, model)
+
+        self.assertEqual(result["qwen_raw_response"], model.raw_response)
+        self.assertEqual(result["validation"]["schema"], "passed")
+        self.assertEqual(result["validation"]["source_match"], "passed")
+        self.assertEqual(
+            result["qwen_parsed_output"]["elements"][1]["properties"][
+                "General_Thickness"
+            ]["value"],
+            None,
+        )
+        self.assertIn("do not analyze", model.prompt)
+
+    def test_inventory_shows_qwen_value_changes_without_rewriting_them(self) -> None:
+        archicad = FakeArchicad(self.source_data)
+        model = FakeModelClient(
+            {
+                "elements": [
+                    {
+                        "element_ref": "E1",
+                        "element_id": "SW - 001",
+                        "element_type": "Wall",
+                        "properties": {
+                            **self.source_data["elements"][0]["properties"],
+                            "General_Height": property_value(
+                                "length", "normal", 9.9
+                            ),
+                        },
+                    },
+                    {
+                        "element_ref": "E2",
+                        "element_id": "FU - 001",
+                        "element_type": "Object",
+                        "properties": self.source_data["elements"][1]["properties"],
+                    },
+                ]
+            }
+        )
+
+        result = inventory_elements(archicad, model)
+
+        self.assertEqual(result["qwen_raw_response"], model.raw_response)
+        self.assertEqual(result["validation"]["schema"], "passed")
+        self.assertEqual(result["validation"]["source_match"], "failed")
+        self.assertEqual(
+            result["qwen_parsed_output"]["elements"][0]["properties"][
+                "General_Height"
+            ]["value"],
+            9.9,
+        )
+        self.assertIn(
+            "Property 'General_Height' differs for E1.",
+            result["validation"]["details"],
+        )
+
+    def test_inventory_exposes_raw_text_when_schema_validation_fails(self) -> None:
+        archicad = FakeArchicad(self.source_data)
+        model = FakeModelClient({"not_elements": []})
+
+        result = inventory_elements(archicad, model)
+
+        self.assertEqual(result["qwen_raw_response"], model.raw_response)
+        self.assertIsNone(result["qwen_parsed_output"])
+        self.assertEqual(result["validation"]["schema"], "failed")
+        self.assertEqual(result["validation"]["source_match"], "not_checked")
+        self.assertIsInstance(result["validation"]["details"], str)
 
 
 if __name__ == "__main__":
