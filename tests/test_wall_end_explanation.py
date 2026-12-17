@@ -9,6 +9,7 @@ from archicad_ai_assistant.wall_end_explanation import (
     _finding_id,
     explain_fractional_findings,
     explain_wall_end_findings,
+    repeat_fractional_explanations,
     repeat_wall_end_explanations,
 )
 
@@ -251,6 +252,57 @@ def _fractional_entries() -> list[dict[str, str]]:
             ),
             "architect_check": (
                 "In Archicad, inspect the junction of SW - 012 and SW - 002."
+            ),
+        },
+    ]
+
+
+def _measurement_geometry_report() -> dict[str, Any]:
+    report = _fractional_geometry_report()
+    length_element = report["elements"][1]
+    length_element["coordinate_length_mm"] = 4200.5
+    length_element["general_3d_length_mm"] = 6100.0
+    length_element["review_checks"] = [
+        {
+            "measurement": "endpoint_reference_line_length",
+            "original_value": 4200.5,
+            "fractional_distance": 0.5,
+            "tolerance": 0.000002,
+            "unit": "mm",
+            "wall_guids": [_BOTTOM_WALL_GUID],
+            "status": "needs_review",
+        }
+    ]
+    return report
+
+
+def _measurement_entries() -> list[dict[str, str]]:
+    return [
+        {
+            "explanation": (
+                "A fractional millimetre height needs review under the "
+                "project rule; it is not a confirmed error."
+            ),
+            "architect_check": (
+                "In Archicad, inspect the height of SW - 012."
+            ),
+        },
+        {
+            "explanation": (
+                "A fractional degree angle needs review under the project "
+                "rule; it is not a confirmed error."
+            ),
+            "architect_check": (
+                "In Archicad, inspect the junction of SW - 012 and SW - 002."
+            ),
+        },
+        {
+            "explanation": (
+                "A fractional millimetre endpoint-based length needs review "
+                "under the project rule; it is not a confirmed error."
+            ),
+            "architect_check": (
+                "In Archicad, inspect the reference-line endpoints of SW - 002."
             ),
         },
     ]
@@ -906,7 +958,7 @@ class WallEndExplanationTests(unittest.TestCase):
             report["angles"][0]
         ))
 
-    def test_fractional_height_and_angle_require_measurements(self) -> None:
+    def test_fractional_height_and_angle_need_not_repeat_measurements(self) -> None:
         report = _fractional_geometry_report()
         entries = _fractional_entries()
         entries[0]["explanation"] = "This height needs review."
@@ -918,16 +970,9 @@ class WallEndExplanationTests(unittest.TestCase):
             ),
         )
 
-        self.assertTrue(
-            all(item["status"] == "rejected" for item in result["finding_results"])
-        )
-        self.assertIn(
-            "missing the exact wall height",
-            result["finding_results"][0]["attempts"][0]["reason"],
-        )
-        self.assertIn(
-            "missing the exact angle",
-            result["finding_results"][1]["attempts"][0]["reason"],
+        self.assertEqual(
+            [item["status"] for item in result["finding_results"]],
+            ["accepted", "accepted"],
         )
 
     def test_fractional_height_and_angle_reject_invented_measurements(self) -> None:
@@ -1012,6 +1057,188 @@ class WallEndExplanationTests(unittest.TestCase):
             89.8889,
         )
         self.assertEqual(_display_angle_value(90.1111, tolerance), 90.1111)
+
+    def test_python_facts_for_height_angle_and_endpoint_length(self) -> None:
+        report = _measurement_geometry_report()
+        entries = _measurement_entries()
+        model = FakeModelClient(
+            [json.dumps({"explanations": [entry]}) for entry in entries]
+        )
+
+        result = explain_fractional_findings(
+            report,
+            model,
+            ("height", "angle", "length"),
+        )
+
+        self.assertEqual(
+            [item["status"] for item in result["finding_results"]],
+            ["accepted", "accepted", "accepted"],
+        )
+        self.assertEqual(
+            [item["finding_type"] for item in result["finding_results"]],
+            ["height", "angle", "length"],
+        )
+        joined_by_type = {
+            item["finding_type"]: item
+            for item in result["finding_results"]
+        }
+        self.assertEqual(
+            joined_by_type["height"]["facts_sentence"],
+            "Wall SW - 012 has a height of 3100.5 mm.",
+        )
+        self.assertEqual(
+            joined_by_type["angle"]["facts_sentence"],
+            "The smaller angle between the reference lines of SW - 012 and "
+            "SW - 002 is 89.5 degrees, not a room interior angle.",
+        )
+        self.assertEqual(
+            joined_by_type["length"]["facts_sentence"],
+            "Wall SW - 002 has an endpoint-based reference-line length of "
+            "4200.5 mm.",
+        )
+        self.assertEqual(
+            joined_by_type["length"]["qwen_input"][
+                "endpoint_reference_line_length"
+            ],
+            {"value": 4200.5, "unit": "mm"},
+        )
+        self.assertNotIn(
+            "general_3d_length_mm",
+            joined_by_type["length"]["qwen_input"],
+        )
+        self.assertNotIn(
+            "General_3DLength",
+            json.dumps(joined_by_type["length"]["qwen_input"]),
+        )
+        self.assertNotIn(
+            "6100.0",
+            json.dumps(joined_by_type["length"]["qwen_input"]),
+        )
+        for item in result["finding_results"]:
+            self.assertEqual(
+                item["wall_guids"],
+                item["python_joined_finding"]["wall_guids"],
+            )
+            self.assertEqual(
+                item["facts_sentence"],
+                item["python_joined_finding"]["facts_sentence"],
+            )
+            self.assertEqual(
+                item["python_joined_finding"]["source_finding"],
+                next(
+                    source
+                    for source in result["source_findings"]
+                    if _finding_id(source) == item["finding_id"]
+                ),
+            )
+        self.assertNotIn("In Archicad", entries[0]["explanation"])
+        self.assertEqual(len(model.prompts), 3)
+
+    def test_measurement_findings_reject_unsupplied_numbers(self) -> None:
+        report = _measurement_geometry_report()
+        entries = _measurement_entries()
+        for entry in entries:
+            entry["explanation"] += " The additional value is 77.0 mm."
+        result = explain_fractional_findings(
+            report,
+            FakeModelClient(
+                [json.dumps({"explanations": [entry]}) for entry in entries]
+            ),
+            ("height", "angle", "length"),
+        )
+
+        self.assertEqual(
+            [item["status"] for item in result["finding_results"]],
+            ["rejected", "rejected", "rejected"],
+        )
+        self.assertTrue(
+            all(
+                "not present in its source measurements"
+                in item["attempts"][0]["reason"]
+                for item in result["finding_results"]
+            )
+        )
+
+    def test_measurement_findings_reject_confirmed_error_language(self) -> None:
+        report = _measurement_geometry_report()
+        entries = _measurement_entries()
+        for entry in entries:
+            entry["explanation"] = "This is a confirmed modelling error."
+        result = explain_fractional_findings(
+            report,
+            FakeModelClient(
+                [json.dumps({"explanations": [entry]}) for entry in entries]
+            ),
+            ("height", "angle", "length"),
+        )
+
+        self.assertEqual(
+            [item["status"] for item in result["finding_results"]],
+            ["rejected", "rejected", "rejected"],
+        )
+        self.assertTrue(
+            all(
+                "confirmed error" in item["attempts"][0]["reason"]
+                for item in result["finding_results"]
+            )
+        )
+
+    def test_measurement_explanation_must_not_start_with_archicad(self) -> None:
+        report = _measurement_geometry_report()
+        entries = _measurement_entries()
+        for entry in entries:
+            entry["explanation"] = (
+                "In Archicad, this fractional value needs review."
+            )
+        result = explain_fractional_findings(
+            report,
+            FakeModelClient(
+                [json.dumps({"explanations": [entry]}) for entry in entries]
+            ),
+            ("height", "angle", "length"),
+        )
+
+        self.assertEqual(
+            [item["status"] for item in result["finding_results"]],
+            ["rejected", "rejected", "rejected"],
+        )
+        self.assertTrue(
+            all(
+                "must not start with 'In Archicad'"
+                in item["attempts"][0]["reason"]
+                for item in result["finding_results"]
+            )
+        )
+
+    def test_repeat_fractional_explanations_summarizes_all_three_types(self) -> None:
+        report = _measurement_geometry_report()
+        entries = _measurement_entries()
+        valid_responses = [
+            json.dumps({"explanations": [entry]})
+            for _ in range(5)
+            for entry in entries
+        ]
+
+        result = repeat_fractional_explanations(
+            report,
+            FakeModelClient(valid_responses),
+            repeat_count=5,
+            finding_types=("height", "angle", "length"),
+        )
+
+        self.assertEqual(result["repeat_count"], 5)
+        self.assertEqual(len(result["finding_results"]), 3)
+        self.assertTrue(
+            all(
+                item["accepted_count"] == 5 and item["rejected_count"] == 0
+                for item in result["finding_results"]
+            )
+        )
+        self.assertTrue(
+            all(item["facts_sentence"] for item in result["finding_results"])
+        )
+        self.assertEqual(len(result["source_findings"]), 3)
 
     def test_unverified_source_findings_are_not_sent_to_model(self) -> None:
         self.geometry_report["wall_end_findings"].append(
