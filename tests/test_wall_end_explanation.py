@@ -1,16 +1,22 @@
 import json
 import math
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 
 from archicad_ai_assistant.wall_end_explanation import (
     EXPLANATION_RESPONSE_FORMAT,
     _display_angle_value,
     _finding_id,
+    _report_completeness,
+    build_qc_report,
     explain_fractional_findings,
     explain_wall_end_findings,
+    format_qc_report_text,
     repeat_fractional_explanations,
     repeat_wall_end_explanations,
+    _write_report_output,
 )
 
 
@@ -1239,6 +1245,271 @@ class WallEndExplanationTests(unittest.TestCase):
             all(item["facts_sentence"] for item in result["finding_results"])
         )
         self.assertEqual(len(result["source_findings"]), 3)
+
+    def test_qc_report_includes_each_source_review_finding_once(self) -> None:
+        geometry_report = _measurement_geometry_report()
+
+        report = build_qc_report(geometry_report)
+
+        source_findings = [
+            *geometry_report["wall_end_findings"],
+            *geometry_report["angles"],
+            *[
+                check
+                for element in geometry_report["elements"]
+                for check in element.get("review_checks", [])
+                if check["status"] == "needs_review"
+            ],
+        ]
+        self.assertEqual(report["completeness"]["complete"], True)
+        self.assertEqual(
+            report["completeness"]["source_finding_count"],
+            len(source_findings),
+        )
+        self.assertEqual(
+            report["completeness"]["reported_finding_count"],
+            len(source_findings),
+        )
+        self.assertEqual(
+            {row["finding_id"] for row in report["findings"]},
+            {_finding_id(source) for source in source_findings},
+        )
+        self.assertEqual(len(report["findings"]), len(source_findings))
+        self.assertTrue(
+            all(row["review_status"] == "needs_review" for row in report["findings"])
+        )
+
+    def test_missing_or_rejected_explanations_do_not_remove_findings(self) -> None:
+        geometry_report = _measurement_geometry_report()
+        source_ids = [
+            _finding_id(source)
+            for source in (
+                geometry_report["wall_end_findings"]
+                + geometry_report["angles"]
+                + [
+                    check
+                    for element in geometry_report["elements"]
+                    for check in element.get("review_checks", [])
+                    if check["status"] == "needs_review"
+                ]
+            )
+        ]
+        accepted_id, rejected_id = source_ids[:2]
+        explanation_result = {
+            "python_joined_findings": [
+                {
+                    "finding_id": accepted_id,
+                    "explanation": "This finding needs review.",
+                    "architect_check": "In Archicad, inspect the wall.",
+                }
+            ],
+            "finding_results": [
+                {
+                    "finding_id": accepted_id,
+                    "status": "accepted",
+                },
+                {
+                    "finding_id": rejected_id,
+                    "status": "rejected",
+                    "reasons": [{"reason": "Response did not pass validation."}],
+                },
+            ],
+        }
+
+        report = build_qc_report(geometry_report, explanation_result)
+
+        self.assertEqual(len(report["findings"]), len(source_ids))
+        self.assertEqual(report["finding_count"], len(source_ids))
+        self.assertEqual(
+            report["explanation_availability"],
+            {
+                "available_count": 1,
+                "unavailable_count": len(source_ids) - 1,
+                "rejected_count": 1,
+            },
+        )
+        by_id = {row["finding_id"]: row for row in report["findings"]}
+        self.assertEqual(
+            by_id[accepted_id]["optional_explanation"]["status"],
+            "available",
+        )
+        self.assertEqual(
+            by_id[rejected_id]["optional_explanation"]["status"],
+            "unavailable",
+        )
+        self.assertIn(
+            "Response did not pass validation.",
+            by_id[rejected_id]["optional_explanation"]["reason"],
+        )
+
+    def test_duplicate_display_ids_remain_distinct_by_wall_guid(self) -> None:
+        geometry_report = _measurement_geometry_report()
+        geometry_report["elements"][0]["element_id"] = "DUPLICATE"
+        geometry_report["elements"][1]["element_id"] = "DUPLICATE"
+
+        report = build_qc_report(geometry_report)
+        duplicate_named_walls = [
+            wall
+            for row in report["findings"]
+            for wall in row["walls"]
+            if wall["display_id"] == "DUPLICATE"
+        ]
+
+        self.assertGreaterEqual(len(duplicate_named_walls), 2)
+        self.assertEqual(
+            {wall["guid"] for wall in duplicate_named_walls},
+            {_SW012_GUID, _BOTTOM_WALL_GUID},
+        )
+        self.assertNotEqual(
+            _SW012_GUID,
+            _BOTTOM_WALL_GUID,
+        )
+        self.assertTrue(report["completeness"]["complete"])
+
+    def test_shared_angle_is_associated_with_both_walls_but_counted_once(self) -> None:
+        geometry_report = _measurement_geometry_report()
+
+        report = build_qc_report(geometry_report)
+        angle_id = _finding_id(geometry_report["angles"][0])
+        angle_rows = [
+            row for row in report["findings"]
+            if row["finding_id"] == angle_id
+        ]
+
+        self.assertEqual(len(angle_rows), 1)
+        self.assertEqual(
+            report["overview_by_wall_guid"][_SW012_GUID]["finding_types"],
+            [
+                {"finding_type": "smaller_junction_angle", "count": 1},
+                {"finding_type": "wall_end", "count": 1},
+                {"finding_type": "wall_height", "count": 1},
+            ],
+        )
+        self.assertEqual(report["finding_count"], len(report["findings"]))
+        for guid in (_SW012_GUID, _BOTTOM_WALL_GUID):
+            overview_ids = {
+                row["finding_id"]
+                for row in report["findings"]
+                if guid in row["wall_guids"]
+            }
+            self.assertIn(angle_id, overview_ids)
+        self.assertEqual(report["finding_count"], 5)
+
+    def test_completeness_fails_for_missing_duplicate_and_unexpected_ids(self) -> None:
+        cases = [
+            (["a", "b"], ["a"]),
+            (["a"], ["a", "a"]),
+            (["a"], ["a", "unexpected"]),
+        ]
+        for source_ids, reported_ids in cases:
+            with self.subTest(source_ids=source_ids, reported_ids=reported_ids):
+                result = _report_completeness(source_ids, reported_ids)
+                self.assertFalse(result["complete"])
+
+        missing = _report_completeness(["a", "b"], ["a"])
+        duplicate = _report_completeness(["a"], ["a", "a"])
+        unexpected = _report_completeness(["a"], ["a", "unexpected"])
+        self.assertEqual(missing["missing_finding_ids"], ["b"])
+        self.assertEqual(duplicate["duplicate_report_finding_ids"], ["a"])
+        self.assertEqual(unexpected["unexpected_report_finding_ids"], ["unexpected"])
+
+    def test_wall_end_roles_and_inside_penetration_are_in_report(self) -> None:
+        report = build_qc_report(_measurement_geometry_report())
+        close_finding = next(
+            row for row in report["findings"]
+            if row["reason"] == "wall end close to wall"
+        )
+        inside_finding = next(
+            row for row in report["findings"]
+            if row["reason"] == "reference line ends inside wall"
+        )
+
+        self.assertEqual(
+            (close_finding["ending_wall"]["guid"], close_finding["target_wall"]["guid"]),
+            (_SW012_GUID, _BOTTOM_WALL_GUID),
+        )
+        self.assertEqual(
+            (inside_finding["ending_wall"]["guid"], inside_finding["target_wall"]["guid"]),
+            (_SW013_GUID, _SW005_GUID),
+        )
+        self.assertIn("close_threshold", close_finding["measurements"])
+        self.assertNotIn("close_threshold", inside_finding["measurements"])
+        self.assertAlmostEqual(
+            inside_finding["measurements"]["penetration_depth"]["value"],
+            200.0,
+        )
+        self.assertEqual(
+            inside_finding["measurements"]["penetration_depth"]["unit"],
+            "mm",
+        )
+        self.assertAlmostEqual(
+            inside_finding["measurements"]["remaining_to_far_face"]["value"],
+            100.0,
+        )
+        self.assertEqual(
+            inside_finding["measurements"]["remaining_to_far_face"]["unit"],
+            "mm",
+        )
+        self.assertEqual(inside_finding["entry_face"], "inside_face")
+        self.assertEqual(inside_finding["far_face"], "outside_face")
+
+    def test_text_report_contains_every_finding_id_and_formats_values(self) -> None:
+        geometry_report = _measurement_geometry_report()
+        geometry_report["angles"][0]["original_value"] = 89.88890000040158
+        geometry_report["wall_end_findings"][0][
+            "distance_to_nearest_face_mm"
+        ] = 199.999999999
+        report = build_qc_report(geometry_report)
+
+        text = format_qc_report_text(report)
+
+        self.assertIn("Findings: 5", text)
+        self.assertIn("Completeness: complete", text)
+        self.assertIn("Tapir version: 3.0.0", text)
+        for finding in report["findings"]:
+            self.assertEqual(
+                text.count(finding["finding_id"]),
+                len(finding["wall_guids"]),
+            )
+        self.assertIn("200 mm from the inside face", text)
+        self.assertIn("penetration depth 200 mm", text)
+        self.assertIn("100 mm remaining to the outside face", text)
+        self.assertNotIn("face face", text)
+        self.assertIn("close threshold 600 mm", text)
+        self.assertIn("89.8889 degrees", text)
+        inside_id = next(
+            row["finding_id"]
+            for row in report["findings"]
+            if row["reason"] == "reference line ends inside wall"
+        )
+        inside_lines = [
+            line for line in text.splitlines()
+            if inside_id in line
+        ]
+        self.assertEqual(len(inside_lines), 2)
+        self.assertTrue(all("threshold" not in line for line in inside_lines))
+        self.assertNotRegex(text, r"\d+\.\d{7,}")
+        self.assertNotIn("error", text.lower())
+        self.assertNotIn("incorrect", text.lower())
+
+    def test_report_output_is_saved_only_inside_repository(self) -> None:
+        repository_root = Path(__file__).resolve().parents[1]
+        content = "QC report text\n"
+        with tempfile.TemporaryDirectory(
+            prefix="qc-report-test-",
+            dir=repository_root,
+        ) as temporary_directory:
+            output_path = Path(temporary_directory) / "report.txt"
+            saved_path = _write_report_output(str(output_path), content)
+            self.assertEqual(saved_path.read_text(encoding="utf-8"), content)
+            self.assertTrue(saved_path.is_relative_to(repository_root))
+
+        with tempfile.TemporaryDirectory(prefix="qc-report-outside-") as outside:
+            with self.assertRaisesRegex(ValueError, "inside the repository"):
+                _write_report_output(
+                    str(Path(outside) / "report.txt"),
+                    content,
+                )
 
     def test_unverified_source_findings_are_not_sent_to_model(self) -> None:
         self.geometry_report["wall_end_findings"].append(

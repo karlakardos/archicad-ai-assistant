@@ -1,0 +1,26 @@
+Archicad quality-control report
+Findings: 7 | Completeness: complete (source 7, reported 7) | Tapir version: 3.0.0
+Optional explanations: 0 available, 7 unavailable.
+
+Wall SW - 013 | GUID 05596ea4-1d52-a64a-a29a-1f5a5e61f424 | 1 finding(s)
+  - 5c919fef8b6a9643: needs review (ending wall SW - 013; target wall SW - 005); penetration depth 200 mm from the inside face; 100 mm remaining to the outside face; wall thickness 300 mm. Reason: the reference line ends inside the target wall.
+
+Wall SW - 012 | GUID 1c46c6df-bf89-0d48-87c3-ee3d0618980b | 1 finding(s)
+  - 434a29133322c58d: needs review (ending wall SW - 012; target wall SW - 002); 200 mm from the inside face; wall thickness 300 mm; close threshold 600 mm. Reason: the wall end is close to the target wall.
+
+Wall SW - 005 | GUID 1fb3571b-0892-5a4e-b772-8e1cbdc498d3 | 1 finding(s)
+  - 5c919fef8b6a9643: needs review (target wall SW - 005; ending wall SW - 013); penetration depth 200 mm from the inside face; 100 mm remaining to the outside face; wall thickness 300 mm. Reason: the reference line ends inside the target wall.
+
+Wall SW - 002 | GUID 2d4583bb-0115-1c46-9ca1-238de052289e | 4 finding(s)
+  - 0f115da242a802fe: needs review; 9017.451569 mm. Reason: the fractional endpoint-based reference-line length exceeds the whole-millimetre tolerance.
+  - 89fec31917fcbfc0: needs review; 3010.9 mm. Reason: the fractional wall height exceeds the whole-millimetre tolerance.
+  - 0741621af2db6ed1: needs review (with SW - 004 (GUID dc90fa88-6c16-e842-be43-5a7b6e133b3b)); 89.8889 degrees. Reason: the fractional angle exceeds the whole-degree tolerance.
+  - 434a29133322c58d: needs review (target wall SW - 002; ending wall SW - 012); 200 mm from the inside face; wall thickness 300 mm; close threshold 600 mm. Reason: the wall end is close to the target wall.
+
+Wall SW - 002 | GUID 647c2af3-a325-1b49-ba12-c51e86ae5d47 | 1 finding(s)
+  - 414ed5cb03346346: needs review (with SW - 004 (GUID dc90fa88-6c16-e842-be43-5a7b6e133b3b)); 89.8889 degrees. Reason: the fractional angle exceeds the whole-degree tolerance.
+
+Wall SW - 004 | GUID dc90fa88-6c16-e842-be43-5a7b6e133b3b | 3 finding(s)
+  - d028361363d448dc: needs review; 9000.01692 mm. Reason: the fractional endpoint-based reference-line length exceeds the whole-millimetre tolerance.
+  - 414ed5cb03346346: needs review (with SW - 002 (GUID 647c2af3-a325-1b49-ba12-c51e86ae5d47)); 89.8889 degrees. Reason: the fractional angle exceeds the whole-degree tolerance.
+  - 0741621af2db6ed1: needs review (with SW - 002 (GUID 2d4583bb-0115-1c46-9ca1-238de052289e)); 89.8889 degrees. Reason: the fractional angle exceeds the whole-degree tolerance.

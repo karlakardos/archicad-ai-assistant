@@ -9,8 +9,10 @@ import logging
 import math
 import re
 import sys
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.error import URLError
 
@@ -52,9 +54,10 @@ _PENETRATION_DEPTH_DEFINITION = (
     "face on the side of the source wall's other endpoint."
 )
 _HEIGHT_PROMPT = """\
-Explain why the Python-detected fractional wall height needs review under the
-current project rule. Write one short sentence in explanation. Do not start it
-with "In Archicad"; do not call the finding a confirmed error.
+Briefly explain that the Python-detected fractional wall height needs review
+under the current project rule. Do not speculate about causes or consequences.
+Write one short sentence in explanation. Do not start it with "In Archicad";
+do not call the finding a confirmed error.
 
 Write architect_check as one different action beginning "In Archicad, inspect"
 and name the supplied wall. Return exactly one JSON explanation matching the
@@ -72,9 +75,10 @@ Current finding data:
 {input_data}
 """
 _ANGLE_PROMPT = """\
-Explain why the Python-detected fractional connected-wall angle needs review
-under the current project rule. Write one short sentence in explanation. Do not
-start it with "In Archicad"; do not call the finding a confirmed error.
+Briefly explain that the Python-detected fractional connected-wall angle needs
+review under the current project rule. Do not speculate about causes or
+consequences. Write one short sentence in explanation. Do not start it with
+"In Archicad"; do not call the finding a confirmed error.
 
 Write architect_check as one different action beginning "In Archicad, inspect"
 and name both supplied walls. Return exactly one JSON explanation matching the
@@ -94,10 +98,10 @@ Current finding data:
 {input_data}
 """
 _LENGTH_PROMPT = """\
-Explain why the Python-detected fractional endpoint-based reference-line length
-needs review under the current project rule. Write one short sentence in
-explanation. Do not start it with "In Archicad"; do not call the finding a
-confirmed error.
+Briefly explain that the Python-detected fractional endpoint-based
+reference-line length needs review under the current project rule. Do not
+speculate about causes or consequences. Write one short sentence in explanation.
+Do not start it with "In Archicad"; do not call the finding a confirmed error.
 
 Write architect_check as one different action beginning "In Archicad, inspect"
 and name the supplied wall. Return exactly one JSON explanation matching the
@@ -173,9 +177,10 @@ EXPLANATION_RESPONSE_FORMAT = {
 }
 
 _EXPLANATION_PROMPT = """\
-Explain this Python finding in simple language. It needs review; it is not a
-confirmed error. Follow review_basis and preserve all supplied measurements
-and units. Return one JSON explanation matching the schema.
+Briefly explain this Python finding in simple language. It needs review; it is
+not a confirmed error. Do not speculate about causes or consequences. Follow
+review_basis and preserve all supplied measurements and units. Return one JSON
+explanation matching the schema.
 
 Use architect_check for one concrete Archicad action. Begin with
 "In Archicad, inspect ...". Name the endpoint and both walls. Keep it
@@ -764,6 +769,551 @@ def _python_facts_sentence(
             f"{source_value} {source_unit}, not a room interior angle."
         )
     raise ValueError(f"Unsupported Python facts type: {finding_kind!r}")
+
+
+def _review_source_findings(
+    geometry_report: Mapping[str, Any],
+) -> list[tuple[str, dict[str, Any]]]:
+    elements = geometry_report.get("elements")
+    if not isinstance(elements, list):
+        raise ValueError("The geometry report has no element identity records.")
+
+    findings: list[tuple[str, dict[str, Any]]] = []
+    for element in elements:
+        if not isinstance(element, dict):
+            raise ValueError("An element identity record is malformed.")
+        checks = element.get("review_checks", [])
+        if not isinstance(checks, list):
+            raise ValueError("An element review_checks value is malformed.")
+        for check in checks:
+            if not isinstance(check, dict) or check.get("status") != "needs_review":
+                continue
+            measurement = check.get("measurement")
+            if not isinstance(measurement, str) or not measurement:
+                raise ValueError("A review check has no measurement identity.")
+            findings.append((measurement, check))
+
+    for collection_name, type_key in (
+        ("angles", "smaller_junction_angle"),
+        ("wall_end_findings", "wall_end"),
+    ):
+        collection = geometry_report.get(collection_name, [])
+        if not isinstance(collection, list):
+            raise ValueError(f"The geometry report {collection_name} is malformed.")
+        for finding in collection:
+            if not isinstance(finding, dict):
+                raise ValueError(f"A {collection_name} finding is malformed.")
+            if finding.get("status") != "needs_review":
+                continue
+            findings.append((type_key, finding))
+    return findings
+
+
+def _source_finding_wall_guids(
+    finding_type: str,
+    source_finding: Mapping[str, Any],
+) -> list[str]:
+    wall_guids = source_finding.get("wall_guids")
+    if (
+        not isinstance(wall_guids, list)
+        or not wall_guids
+        or any(not isinstance(guid, str) or not guid for guid in wall_guids)
+    ):
+        raise ValueError(
+            f"Review finding {finding_type!r} has no valid wall GUID identities."
+        )
+    return list(dict.fromkeys(wall_guids))
+
+
+def _finding_measurements(
+    finding_type: str,
+    source_finding: Mapping[str, Any],
+) -> dict[str, Any]:
+    if finding_type == "wall_end":
+        measurements: dict[str, Any] = {}
+        for field, key in (
+            ("distance_to_nearest_face_mm", "distance_to_nearest_face"),
+            ("thickness_used_mm", "wall_thickness_used"),
+        ):
+            value = source_finding.get(field)
+            if value is not None:
+                measurements[key] = {"value": value, "unit": "mm"}
+        if source_finding.get("reason") == "wall end close to wall":
+            threshold = source_finding.get("close_threshold_mm")
+            if threshold is not None:
+                measurements["close_threshold"] = {
+                    "value": threshold,
+                    "unit": "mm",
+                }
+        return measurements
+
+    value = source_finding.get("original_value")
+    unit = source_finding.get("unit")
+    measurements = {"value": value, "unit": unit}
+    for field, key in (
+        ("fractional_distance", "distance_from_nearest_integer"),
+        ("tolerance", "numerical_tolerance"),
+    ):
+        if field in source_finding:
+            measurements[key] = {
+                "value": source_finding[field],
+                "unit": unit,
+            }
+    if "source_value" in source_finding:
+        measurements["source_measurement"] = {
+            "value": source_finding["source_value"],
+            "unit": source_finding.get("source_unit"),
+        }
+    return measurements
+
+
+def _finding_reason(
+    source_finding: Mapping[str, Any],
+) -> str:
+    source_reason = source_finding.get("reason")
+    if isinstance(source_reason, str) and source_reason:
+        return source_reason
+    fractional_distance = source_finding.get("fractional_distance")
+    tolerance = source_finding.get("tolerance")
+    unit = source_finding.get("unit")
+    if (
+        isinstance(fractional_distance, (int, float))
+        and not isinstance(fractional_distance, bool)
+        and isinstance(tolerance, (int, float))
+        and not isinstance(tolerance, bool)
+        and isinstance(unit, str)
+    ):
+        return (
+            "The distance from the nearest integer "
+            f"({fractional_distance} {unit}) exceeds the existing numerical "
+            f"tolerance ({tolerance} {unit})."
+        )
+    return "Python marked this source finding needs_review."
+
+
+def _report_completeness(
+    source_ids: list[str],
+    reported_ids: list[str],
+) -> dict[str, Any]:
+    source_counts = Counter(source_ids)
+    reported_counts = Counter(reported_ids)
+    source_identity_set = set(source_ids)
+    reported_identity_set = set(reported_ids)
+    source_duplicates = sorted(
+        identity for identity, count in source_counts.items() if count > 1
+    )
+    report_duplicates = sorted(
+        identity for identity, count in reported_counts.items() if count > 1
+    )
+    missing = sorted(source_identity_set - reported_identity_set)
+    unexpected = sorted(reported_identity_set - source_identity_set)
+    complete = not (
+        source_duplicates or report_duplicates or missing or unexpected
+    )
+    return {
+        "complete": complete,
+        "source_finding_count": len(source_ids),
+        "reported_finding_count": len(reported_ids),
+        "source_identity_count": len(source_identity_set),
+        "reported_identity_count": len(reported_identity_set),
+        "missing_finding_ids": missing,
+        "duplicate_source_finding_ids": source_duplicates,
+        "duplicate_report_finding_ids": report_duplicates,
+        "unexpected_report_finding_ids": unexpected,
+    }
+
+
+def _explanation_candidates(
+    explanation_result: Mapping[str, Any] | None,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
+    accepted: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    statuses: dict[str, dict[str, Any]] = {}
+    if not isinstance(explanation_result, Mapping):
+        return accepted, statuses
+
+    joined = explanation_result.get("python_joined_findings", [])
+    if isinstance(joined, list):
+        for finding in joined:
+            if (
+                isinstance(finding, dict)
+                and isinstance(finding.get("finding_id"), str)
+                and isinstance(finding.get("explanation"), str)
+                and isinstance(finding.get("architect_check"), str)
+            ):
+                accepted[finding["finding_id"]].append(finding)
+
+    finding_results = explanation_result.get("finding_results", [])
+    if isinstance(finding_results, list):
+        for result in finding_results:
+            if not isinstance(result, dict) or not isinstance(
+                result.get("finding_id"), str
+            ):
+                continue
+            finding_id = result["finding_id"]
+            statuses[finding_id] = result
+            joined_finding = result.get("python_joined_finding")
+            if (
+                isinstance(joined_finding, dict)
+                and isinstance(joined_finding.get("explanation"), str)
+                and isinstance(joined_finding.get("architect_check"), str)
+            ):
+                accepted[finding_id].append(joined_finding)
+                continue
+            validated = result.get("qwen_validated_result")
+            if isinstance(validated, dict) and result.get("status") == "accepted":
+                explanations = validated.get("explanations")
+                if (
+                    isinstance(explanations, list)
+                    and len(explanations) == 1
+                    and isinstance(explanations[0], dict)
+                    and isinstance(explanations[0].get("explanation"), str)
+                    and isinstance(explanations[0].get("architect_check"), str)
+                ):
+                    accepted[finding_id].append(explanations[0])
+    return accepted, statuses
+
+
+def build_qc_report(
+    geometry_report: Mapping[str, Any],
+    explanation_result: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a source-complete report; explanations are optional annotations."""
+    elements = geometry_report.get("elements")
+    if not isinstance(elements, list):
+        raise ValueError("The geometry report has no element identity records.")
+    elements_by_guid = {
+        element["guid"]: element
+        for element in elements
+        if isinstance(element, dict) and isinstance(element.get("guid"), str)
+    }
+    bodies_by_guid = {
+        body["wall_guid"]: body
+        for body in geometry_report.get("wall_body_geometry", [])
+        if isinstance(body, dict) and isinstance(body.get("wall_guid"), str)
+    }
+    source_findings = _review_source_findings(geometry_report)
+    source_ids = [_finding_id(finding) for _, finding in source_findings]
+    accepted_explanations, explanation_statuses = _explanation_candidates(
+        explanation_result
+    )
+
+    finding_rows: list[dict[str, Any]] = []
+    seen_source_ids: set[str] = set()
+    for finding_type, source_finding in source_findings:
+        finding_id = _finding_id(source_finding)
+        if finding_id in seen_source_ids:
+            continue
+        seen_source_ids.add(finding_id)
+        wall_guids = _source_finding_wall_guids(finding_type, source_finding)
+        walls = [
+            {
+                "guid": guid,
+                "display_id": elements_by_guid.get(guid, {}).get("element_id"),
+            }
+            for guid in wall_guids
+        ]
+        explanation_options = accepted_explanations.get(finding_id, [])
+        explanation_status = explanation_statuses.get(finding_id, {})
+        optional_explanation: dict[str, Any]
+        if len(explanation_options) == 1:
+            accepted = explanation_options[0]
+            optional_explanation = {
+                "status": "available",
+                "explanation": accepted["explanation"],
+                "architect_check": accepted["architect_check"],
+            }
+        elif len(explanation_options) > 1:
+            optional_explanation = {
+                "status": "unavailable",
+                "reason": "Multiple accepted explanations share this finding identity.",
+            }
+        else:
+            reasons = explanation_status.get("reasons")
+            optional_explanation = {
+                "status": "unavailable",
+                "reason": (
+                    "; ".join(
+                        item["reason"]
+                        for item in reasons
+                        if isinstance(item, dict)
+                        and isinstance(item.get("reason"), str)
+                    )
+                    if isinstance(reasons, list) and reasons
+                    else "No accepted explanation is available."
+                ),
+            }
+        row = {
+            "finding_id": finding_id,
+            "finding_type": finding_type,
+            "wall_guids": wall_guids,
+            "walls": walls,
+            "measurements": _finding_measurements(
+                finding_type,
+                source_finding,
+            ),
+            "review_status": source_finding.get("status"),
+            "reason": _finding_reason(source_finding),
+            "optional_explanation": optional_explanation,
+        }
+        if finding_type == "wall_end":
+            ending_guid = source_finding.get("source_wall_guid")
+            target_guid = source_finding.get("target_wall_guid")
+            ending_wall = {
+                "guid": ending_guid,
+                "display_id": elements_by_guid.get(ending_guid, {}).get(
+                    "element_id"
+                ),
+            }
+            target_wall = {
+                "guid": target_guid,
+                "display_id": elements_by_guid.get(target_guid, {}).get(
+                    "element_id"
+                ),
+            }
+            row["ending_wall"] = ending_wall
+            row["target_wall"] = target_wall
+            if source_finding.get("reason") == "reference line ends inside wall":
+                try:
+                    penetration = _penetration_measurement(
+                        source_finding,
+                        elements_by_guid[ending_guid],
+                        bodies_by_guid[target_guid],
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    row["penetration_measurement"] = {
+                        "status": "unavailable",
+                        "reason": str(exc),
+                    }
+                else:
+                    row["penetration_measurement"] = {"status": "available"}
+                    row["measurements"]["penetration_depth"] = {
+                        "value": penetration["penetration_depth_mm"],
+                        "unit": "mm",
+                    }
+                    row["measurements"]["remaining_to_far_face"] = {
+                        "value": penetration["remaining_to_far_face_mm"],
+                        "unit": "mm",
+                    }
+                    row["measurements"]["wall_thickness_used"] = {
+                        "value": penetration["wall_thickness_mm"],
+                        "unit": "mm",
+                    }
+                    row["entry_face"] = penetration["entry_face"]
+                    row["far_face"] = penetration["far_face"]
+        for context_key in (
+            "source_endpoint",
+            "endpoint_coordinate",
+            "nearest_face",
+            "nearest_face_coordinate_m",
+            "junction_type",
+            "junction_coordinate",
+            "source_value",
+            "source_unit",
+        ):
+            if context_key in source_finding:
+                row[context_key] = source_finding[context_key]
+        finding_rows.append(row)
+
+    reported_ids = [row["finding_id"] for row in finding_rows]
+    completeness = _report_completeness(source_ids, reported_ids)
+    overview_by_guid: dict[str, dict[str, Any]] = {}
+    counts_by_guid: dict[str, Counter[str]] = defaultdict(Counter)
+    finding_ids_by_guid: dict[str, set[str]] = defaultdict(set)
+    for row in finding_rows:
+        for guid in row["wall_guids"]:
+            counts_by_guid[guid][row["finding_type"]] += 1
+            finding_ids_by_guid[guid].add(row["finding_id"])
+    for guid in sorted(counts_by_guid):
+        element = elements_by_guid.get(guid, {})
+        overview_by_guid[guid] = {
+            "wall_guid": guid,
+            "display_id": element.get("element_id"),
+            "finding_count": len(finding_ids_by_guid[guid]),
+            "finding_types": [
+                {"finding_type": kind, "count": count}
+                for kind, count in sorted(counts_by_guid[guid].items())
+            ],
+        }
+
+    available_count = sum(
+        row["optional_explanation"]["status"] == "available"
+        for row in finding_rows
+    )
+    rejected_count = sum(
+        explanation_statuses.get(row["finding_id"], {}).get("status")
+        == "rejected"
+        for row in finding_rows
+    )
+    return {
+        "tapir_version": geometry_report.get("tapir_version"),
+        "finding_count": len(finding_rows),
+        "findings": finding_rows,
+        "overview_by_wall_guid": overview_by_guid,
+        "completeness": completeness,
+        "explanation_availability": {
+            "available_count": available_count,
+            "unavailable_count": len(finding_rows) - available_count,
+            "rejected_count": rejected_count,
+        },
+        "unsupported_geometry": geometry_report.get("unsupported_geometry", []),
+    }
+
+
+def _format_report_measurement(value: Any, unit: str) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return f"{value} {unit}"
+    decimal_places = 4 if unit == "degrees" else 6
+    formatted = f"{value:.{decimal_places}f}".rstrip("0").rstrip(".")
+    return f"{formatted or '0'} {unit}"
+
+
+def _plain_reason(finding: Mapping[str, Any]) -> str:
+    finding_type = finding["finding_type"]
+    if finding_type == "wall_end":
+        if finding.get("reason") == "wall end close to wall":
+            return "the wall end is close to the target wall"
+        return "the reference line ends inside the target wall"
+    if finding_type == "wall_height":
+        return "the fractional wall height exceeds the whole-millimetre tolerance"
+    if finding_type == "endpoint_reference_line_length":
+        return (
+            "the fractional endpoint-based reference-line length exceeds "
+            "the whole-millimetre tolerance"
+        )
+    if finding_type == "smaller_junction_angle":
+        return "the fractional angle exceeds the whole-degree tolerance"
+    return "Python marked this finding for review"
+
+
+def _face_label(face: Any, default: str) -> str:
+    if not isinstance(face, str) or not face:
+        return default
+    return face.removesuffix("_face").replace("_", " ")
+
+
+def _finding_text_measurement(finding: Mapping[str, Any]) -> str:
+    finding_type = finding["finding_type"]
+    measurements = finding["measurements"]
+    if finding_type == "wall_end":
+        if finding.get("reason") == "reference line ends inside wall":
+            penetration = finding.get("penetration_measurement", {})
+            if penetration.get("status") == "available":
+                depth = measurements["penetration_depth"]
+                remaining = measurements["remaining_to_far_face"]
+                thickness = measurements["wall_thickness_used"]
+                return (
+                    f"penetration depth {_format_report_measurement(depth['value'], depth['unit'])} "
+                    f"from the {_face_label(finding.get('entry_face'), 'entry')} face; "
+                    f"{_format_report_measurement(remaining['value'], remaining['unit'])} "
+                    f"remaining to the {_face_label(finding.get('far_face'), 'far')} face; "
+                    f"wall thickness {_format_report_measurement(thickness['value'], thickness['unit'])}"
+                )
+            return "penetration and remaining distances are unavailable"
+
+        distance = measurements["distance_to_nearest_face"]
+        thickness = measurements["wall_thickness_used"]
+        threshold = measurements.get("close_threshold")
+        pieces = [
+            f"{_format_report_measurement(distance['value'], distance['unit'])} "
+            f"from the {_face_label(finding.get('nearest_face'), 'nearest')} face",
+            (
+                "wall thickness "
+                f"{_format_report_measurement(thickness['value'], thickness['unit'])}"
+            ),
+        ]
+        if threshold is not None:
+            pieces.append(
+                "close threshold "
+                f"{_format_report_measurement(threshold['value'], threshold['unit'])}"
+            )
+        return "; ".join(pieces)
+
+    return _format_report_measurement(
+        measurements["value"],
+        measurements["unit"],
+    )
+
+
+def format_qc_report_text(report: Mapping[str, Any]) -> str:
+    """Render a Python-only, architect-readable view of a QC report."""
+    completeness = report["completeness"]
+    complete_label = "complete" if completeness["complete"] else "incomplete"
+    explanation_counts = report["explanation_availability"]
+    lines = [
+        "Archicad quality-control report",
+        (
+            f"Findings: {report['finding_count']} | "
+            f"Completeness: {complete_label} "
+            f"(source {completeness['source_finding_count']}, "
+            f"reported {completeness['reported_finding_count']}) | "
+            f"Tapir version: {report.get('tapir_version') or 'unavailable'}"
+        ),
+        (
+            "Optional explanations: "
+            f"{explanation_counts['available_count']} available, "
+            f"{explanation_counts['unavailable_count']} unavailable."
+        ),
+        "",
+    ]
+    for guid, wall_summary in report["overview_by_wall_guid"].items():
+        display_id = wall_summary.get("display_id") or "Display ID unavailable"
+        lines.append(
+            f"Wall {display_id} | GUID {guid} | "
+            f"{wall_summary['finding_count']} finding(s)"
+        )
+        for finding in report["findings"]:
+            if guid not in finding["wall_guids"]:
+                continue
+            wall_roles = []
+            if finding["finding_type"] == "wall_end":
+                ending = finding["ending_wall"]
+                target = finding["target_wall"]
+                if guid == ending["guid"]:
+                    wall_roles.append(
+                        f"ending wall {ending.get('display_id') or ending['guid']}"
+                    )
+                    wall_roles.append(
+                        f"target wall {target.get('display_id') or target['guid']}"
+                    )
+                else:
+                    wall_roles.append(
+                        f"target wall {target.get('display_id') or target['guid']}"
+                    )
+                    wall_roles.append(
+                        f"ending wall {ending.get('display_id') or ending['guid']}"
+                    )
+            else:
+                others = [
+                    wall
+                    for wall in finding["walls"]
+                    if wall["guid"] != guid
+                ]
+                wall_roles.extend(
+                    f"with {wall.get('display_id') or 'wall'} "
+                    f"(GUID {wall['guid']})"
+                    for wall in others
+                )
+            role_text = f" ({'; '.join(wall_roles)})" if wall_roles else ""
+            lines.append(
+                f"  - {finding['finding_id']}: needs review{role_text}; "
+                f"{_finding_text_measurement(finding)}. "
+                f"Reason: {_plain_reason(finding)}."
+            )
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _write_report_output(output_path: str, content: str) -> Path:
+    repository_root = Path(__file__).resolve().parents[2]
+    requested_path = Path(output_path)
+    if not requested_path.is_absolute():
+        requested_path = repository_root / requested_path
+    resolved_path = requested_path.resolve()
+    if not resolved_path.is_relative_to(repository_root):
+        raise ValueError("Report output must be inside the repository folder.")
+    resolved_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_path.write_text(content, encoding="utf-8")
+    return resolved_path
 
 
 def _compare_explanations(
@@ -1528,6 +2078,21 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     parser = argparse.ArgumentParser()
     parser.add_argument(
+        "--report",
+        action="store_true",
+        help="print the complete Python findings report without calling the model",
+    )
+    parser.add_argument(
+        "--report-format",
+        choices=("json", "text"),
+        default="json",
+        help="format used with --report (default: json)",
+    )
+    parser.add_argument(
+        "--report-output",
+        help="save a --report output file inside the repository",
+    )
+    parser.add_argument(
         "--repeat",
         type=_positive_repeat_count,
         help="number of runs per finding (wall-end default: 5)",
@@ -1540,6 +2105,12 @@ def main(argv: list[str] | None = None) -> int:
         help="finding categories to explain (default: wall_end)",
     )
     args = parser.parse_args(argv)
+    if args.report and args.repeat is not None:
+        parser.error("--report cannot be combined with --repeat.")
+    if not args.report and (
+        args.report_format != "json" or args.report_output is not None
+    ):
+        parser.error("--report-format and --report-output require --report.")
     if "wall_end" in args.finding_types and len(args.finding_types) > 1:
         parser.error("wall_end cannot be combined with other finding types.")
 
@@ -1548,6 +2119,30 @@ def main(argv: list[str] | None = None) -> int:
     except (ArchicadConnectionError, TapirUnavailableError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+
+    if args.report:
+        try:
+            report = build_qc_report(geometry_report)
+        except (KeyError, TypeError, ValueError) as exc:
+            print(f"ERROR: Could not build complete QC report: {exc}", file=sys.stderr)
+            return 1
+        report_content = (
+            format_qc_report_text(report)
+            if args.report_format == "text"
+            else json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+        )
+        if args.report_output:
+            try:
+                saved_path = _write_report_output(
+                    args.report_output,
+                    report_content,
+                )
+            except (OSError, ValueError) as exc:
+                print(f"ERROR: Could not save QC report: {exc}", file=sys.stderr)
+                return 1
+            print(f"Saved report to {saved_path}", file=sys.stderr)
+        print(report_content, end="")
+        return 0 if report["completeness"]["complete"] else 1
 
     try:
         model_client = LMStudioClient(max_tokens=1024)
