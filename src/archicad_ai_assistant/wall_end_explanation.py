@@ -1,4 +1,4 @@
-"""Explain two verified wall-end findings using the replaceable local model."""
+"""Explain Python-detected wall findings using the replaceable local model."""
 
 from __future__ import annotations
 
@@ -50,6 +50,67 @@ _ARCHICAD_ACTION_PATTERN = re.compile(
 _PENETRATION_DEPTH_DEFINITION = (
     "Perpendicular distance from the source wall endpoint to the target wall "
     "face on the side of the source wall's other endpoint."
+)
+_HEIGHT_PROMPT = """\
+Explain this Python-detected wall-height finding in simple language. The
+fractional millimetre height needs review under the current project rule; it
+is not a confirmed modelling error. State the supplied height and unit
+exactly, and use the phrase "needs review".
+
+Write architect_check as one concrete action. Begin it with "In Archicad,
+inspect the height of" followed by the supplied wall name. Do not put a number
+or unit in architect_check. Use only the supplied wall and measurement. Return
+one JSON explanation matching the schema.
+
+Do not invent causes, measurements, or findings.
+Do not claim that the height is a confirmed error or intentional.
+Do not mention checks whose status is no_review.
+
+Previous rejection feedback:
+{retry_feedback}
+
+Current finding data:
+{input_data}
+"""
+_ANGLE_PROMPT = """\
+Explain this Python-detected connected-wall angle finding in simple language.
+The supplied value is the smaller undirected angle between the two wall
+reference lines, not a room interior angle. A non-integer degree value needs
+review under the current project rule; it is not a confirmed violation. State
+the supplied angle value and unit exactly, and use the phrase "needs review".
+
+Write architect_check as one concrete action. Begin it with "In Archicad,
+inspect the junction of" followed by both supplied wall names. Do not put a
+number or unit in architect_check. Use only the supplied walls and measurement.
+Return one JSON explanation matching the schema.
+
+Do not claim that 90 degrees is required, calculate a correction, or judge
+whether the angle was intentional.
+Do not invent causes, measurements, or findings.
+Do not mention checks whose status is no_review.
+
+Previous rejection feedback:
+{retry_feedback}
+
+Current finding data:
+{input_data}
+"""
+_ELEMENT_NAME_PATTERN = re.compile(
+    r"\b[A-Z]{1,6}\s*-\s*\d+\b",
+    re.IGNORECASE,
+)
+_ANGLE_90_REQUIRED_PATTERN = re.compile(
+    r"\b(?:90(?:\.0+)?\s*(?:degrees|°)?\s+(?:is\s+)?"
+    r"(?:required|necessary|needed)|"
+    r"(?:must|should|needs?\s+to)\s+be\s+(?:exactly\s+)?"
+    r"90(?:\.0+)?\s*(?:degrees|°)?)\b",
+    re.IGNORECASE,
+)
+_ANGLE_CORRECTION_PATTERN = re.compile(
+    r"\b(?:correct(?:ion)?|adjust(?:ment)?|recalculate|"
+    r"(?:change|set|increase|decrease|raise|lower)\s+(?:the\s+)?angle|"
+    r"intentional(?:ly)?|design intent)\b",
+    re.IGNORECASE,
 )
 
 EXPLANATION_RESPONSE_FORMAT = {
@@ -164,6 +225,18 @@ def _rounded_prompt_measurement(value: Any, label: str) -> int | float:
     if abs(measurement - nearest_integer) <= _LENGTH_REVIEW_TOLERANCE_MM:
         return int(nearest_integer)
     return measurement
+
+
+def _display_angle_value(value: Any, tolerance: Any) -> int | float:
+    angle = _finite_number(value, "angle")
+    numerical_tolerance = _finite_number(tolerance, "angle tolerance")
+    if numerical_tolerance < 0:
+        raise ValueError("angle tolerance must be non-negative.")
+    for decimal_places in range(16):
+        rounded = round(angle, decimal_places)
+        if abs(angle - rounded) <= numerical_tolerance:
+            return int(rounded) if rounded.is_integer() else rounded
+    return angle
 
 
 def _coordinate_xy(value: Any, label: str) -> tuple[float, float]:
@@ -457,22 +530,164 @@ def _prepare_model_input(
     return model_records, sources_by_id, measurements_by_id
 
 
+def _prepare_fractional_model_input(
+    geometry_report: Mapping[str, Any],
+    finding_types: set[str],
+) -> tuple[list[tuple[str, str, dict[str, Any]]], dict[str, dict[str, Any]]]:
+    elements = geometry_report.get("elements")
+    if not isinstance(elements, list):
+        raise ValueError("The geometry report has no element identity records.")
+
+    elements_by_guid: dict[str, dict[str, Any]] = {}
+    for element in elements:
+        if isinstance(element, dict) and isinstance(element.get("guid"), str):
+            elements_by_guid[element["guid"]] = element
+
+    records: list[tuple[str, str, dict[str, Any]]] = []
+    sources_by_id: dict[str, dict[str, Any]] = {}
+
+    def add_source(
+        kind: str,
+        source_finding: dict[str, Any],
+        record: dict[str, Any],
+    ) -> None:
+        finding_id = _finding_id(source_finding)
+        if finding_id in sources_by_id:
+            raise ValueError("Python generated a duplicate finding_id.")
+        records.append((finding_id, kind, record))
+        sources_by_id[finding_id] = source_finding
+
+    if "height" in finding_types:
+        for element in elements:
+            if not isinstance(element, dict):
+                raise ValueError("An element identity record is malformed.")
+            guid = element.get("guid")
+            element_id = element.get("element_id")
+            if not isinstance(guid, str):
+                continue
+            checks = element.get("review_checks", [])
+            if not isinstance(checks, list):
+                raise ValueError(f"Review checks for wall {guid} are malformed.")
+            for check in checks:
+                if (
+                    not isinstance(check, dict)
+                    or check.get("measurement") != "wall_height"
+                    or check.get("status") != "needs_review"
+                ):
+                    continue
+                if not isinstance(element_id, str) or not element_id.strip():
+                    raise ValueError(
+                        f"Wall {guid} has no display ID for its height finding."
+                    )
+                if check.get("wall_guids") != [guid]:
+                    raise ValueError(
+                        f"Height finding for wall {guid} has mismatched source IDs."
+                    )
+                value = _finite_number(check.get("original_value"), "height")
+                if check.get("unit") != "mm":
+                    raise ValueError("A wall-height finding must use millimetres.")
+                record = {
+                    "finding_type": "fractional_wall_height",
+                    "review_basis": (
+                        "This fractional millimetre wall height needs review "
+                        "under the current project rule; it is not a confirmed "
+                        "modelling error."
+                    ),
+                    "source_wall_name": element_id.strip(),
+                    "height": {"value": value, "unit": "mm"},
+                }
+                add_source("height", check, record)
+
+    if "angle" in finding_types:
+        angles = geometry_report.get("angles")
+        if not isinstance(angles, list):
+            raise ValueError("The geometry report has no angle findings.")
+        for source_finding in angles:
+            if (
+                not isinstance(source_finding, dict)
+                or source_finding.get("measurement") != "smaller_junction_angle"
+                or source_finding.get("status") != "needs_review"
+            ):
+                continue
+            wall_guids = source_finding.get("wall_guids")
+            if not isinstance(wall_guids, list) or len(wall_guids) != 2:
+                raise ValueError("A connected-wall angle must identify two walls.")
+            wall_names: list[str] = []
+            for guid in wall_guids:
+                element = elements_by_guid.get(guid)
+                element_id = element.get("element_id") if element else None
+                if not isinstance(element_id, str) or not element_id.strip():
+                    raise ValueError(
+                        f"Angle finding wall {guid!r} has no display ID."
+                    )
+                wall_names.append(element_id.strip())
+            if len(set(wall_guids)) != 2:
+                raise ValueError("A connected-wall angle repeats a wall GUID.")
+            if source_finding.get("unit") != "degrees":
+                raise ValueError("A connected-wall angle must use degrees.")
+            value = _finite_number(
+                source_finding.get("original_value"),
+                "connected-wall angle",
+            )
+            displayed_value = _display_angle_value(
+                value,
+                source_finding.get("tolerance"),
+            )
+            junction_type = source_finding.get("junction_type")
+            if not isinstance(junction_type, str) or not junction_type:
+                raise ValueError("A connected-wall angle has no junction type.")
+            record = {
+                "finding_type": "connected_wall_angle",
+                "review_basis": (
+                    "This is the smaller undirected angle between the two "
+                    "connected wall reference lines, not a room interior "
+                    "angle. Its non-integer degree value needs review under "
+                    "the current project rule; it is not a confirmed violation."
+                ),
+                "wall_names": wall_names,
+                "junction_type": junction_type,
+                "angle": {
+                    "value": displayed_value,
+                    "unit": "degrees",
+                },
+            }
+            add_source("angle", source_finding, record)
+
+    return records, sources_by_id
+
+
 def _compare_explanations(
     response: _ExplanationResponse,
     record: dict[str, Any],
     finding_id: str,
+    finding_kind: str = "wall_end",
 ) -> list[str]:
     item = response.explanations[0]
-    return _validate_explanation_text(item, record, finding_id)
+    return _validate_explanation_text(item, record, finding_id, finding_kind)
 
 
 def _mask_source_identifiers(text: str, record: Mapping[str, Any]) -> str:
     masked = text
-    for wall_name in (record["source_wall_name"], record["target_wall_name"]):
+    for wall_name in _record_wall_names(record):
         pattern = _display_id_pattern(wall_name)
         if pattern:
             masked = re.sub(pattern, " ", masked, flags=re.IGNORECASE)
     return masked
+
+
+def _record_wall_names(record: Mapping[str, Any]) -> list[str]:
+    names = record.get("wall_names")
+    if isinstance(names, list) and all(isinstance(name, str) for name in names):
+        return names
+    source_name = record.get("source_wall_name")
+    target_name = record.get("target_wall_name")
+    if isinstance(source_name, str):
+        return (
+            [source_name, target_name]
+            if isinstance(target_name, str)
+            else [source_name]
+        )
+    return []
 
 
 def _display_id_pattern(display_id: str) -> str:
@@ -502,10 +717,17 @@ def _validate_explanation_text(
     item: _Explanation,
     record: Mapping[str, Any],
     finding_id: str,
+    finding_kind: str = "wall_end",
 ) -> list[str]:
     errors: list[str] = []
     combined_text = f"{item.explanation} {item.architect_check}"
-    if re.search(r"\b(?:angle|no[_ -]?review)\b", combined_text, re.IGNORECASE):
+    if finding_kind != "angle" and re.search(
+        r"\bangle\b", combined_text, re.IGNORECASE
+    ):
+        errors.append(
+            f"Explanation {finding_id!r} mentions an unrelated angle check."
+        )
+    if re.search(r"\bno[_ -]?review\b", combined_text, re.IGNORECASE):
         errors.append(
             f"Explanation {finding_id!r} mentions a separate no_review check."
         )
@@ -513,8 +735,23 @@ def _validate_explanation_text(
         errors.append(
             f"Explanation {finding_id!r} contains a worked-example placeholder."
         )
+    if finding_kind == "angle" and re.search(
+        _ANGLE_90_REQUIRED_PATTERN,
+        combined_text,
+    ):
+        errors.append(
+            f"Explanation {finding_id!r} claims that 90 degrees is required."
+        )
+    if finding_kind == "angle" and re.search(
+        _ANGLE_CORRECTION_PATTERN,
+        combined_text,
+    ):
+        errors.append(
+            f"Explanation {finding_id!r} calculates or recommends an "
+            "angle correction or judges design intent."
+        )
 
-    is_inside_wall = "penetration_depth" in record
+    is_inside_wall = finding_kind == "wall_end" and "penetration_depth" in record
     combined_mentions = _number_mentions(combined_text, record)
     if is_inside_wall and re.search(r"\bthreshold\b", combined_text, re.IGNORECASE):
         errors.append(
@@ -530,7 +767,17 @@ def _validate_explanation_text(
         )
 
     explanation_mentions = _number_mentions(item.explanation, record)
-    if is_inside_wall:
+    if finding_kind == "height":
+        height = record["height"]
+        expected_measurements = [
+            (Decimal(str(height["value"])), height["unit"], "wall height")
+        ]
+    elif finding_kind == "angle":
+        angle = record["angle"]
+        expected_measurements = [
+            (Decimal(str(angle["value"])), angle["unit"], "angle")
+        ]
+    elif is_inside_wall:
         expected_measurements = [
             (
                 Decimal(str(record["penetration_depth"]["value"])),
@@ -568,10 +815,12 @@ def _validate_explanation_text(
                 f"Explanation {finding_id!r} contains a number "
                 f"({value}) not present in its source measurements."
             )
-        elif unit != "mm":
+        elif unit != expected_measurements[0][1] and not (
+            expected_measurements[0][1] == "degrees" and unit == "°"
+        ):
             errors.append(
                 f"Explanation {finding_id!r} must state each measurement "
-                "with its source unit 'mm'."
+                f"with its source unit {expected_measurements[0][1]!r}."
             )
     for expected_value, expected_unit, label in expected_measurements:
         if (expected_value, expected_unit) not in explanation_mentions:
@@ -591,7 +840,19 @@ def _validate_explanation_text(
             f"architect_check for {finding_id!r} must begin with "
             "'In Archicad, inspect' and describe a concrete action."
         )
-    for wall_name in (record["source_wall_name"], record["target_wall_name"]):
+    wall_names = _record_wall_names(record)
+    text_to_check = (
+        combined_text
+        if finding_kind in {"height", "angle"}
+        else item.architect_check
+    )
+    masked_text = _mask_source_identifiers(text_to_check, record)
+    if _ELEMENT_NAME_PATTERN.search(masked_text):
+        errors.append(
+            f"Explanation {finding_id!r} names an element not present in its "
+            "Python source."
+        )
+    for wall_name in wall_names:
         if not re.search(
             _display_id_pattern(wall_name),
             item.architect_check,
@@ -601,19 +862,74 @@ def _validate_explanation_text(
                 f"architect_check for {finding_id!r} must name both "
                 "wall IDs from Python."
             )
-    if not re.search(r"\bendpoint\b", item.architect_check, re.IGNORECASE):
-        errors.append(
-            f"architect_check for {finding_id!r} must identify the endpoint."
-        )
-    if not re.search(
-        r"\b(?:face|reference line)\b",
-        item.architect_check,
-        re.IGNORECASE,
+    if finding_kind == "height" and not re.search(
+        r"\bheight\b", item.architect_check, re.IGNORECASE
     ):
         errors.append(
-            f"architect_check for {finding_id!r} must name the target "
-            "face or reference line."
+            f"architect_check for {finding_id!r} must suggest inspecting "
+            "the wall height."
         )
+    elif finding_kind == "angle":
+        if not re.search(r"\bneeds?\s+review\b", item.explanation, re.IGNORECASE):
+            errors.append(
+                f"Explanation {finding_id!r} must describe the fractional "
+                "angle as needing review."
+            )
+        if not re.search(r"\bsmaller\b", item.explanation, re.IGNORECASE) or not re.search(
+            r"\breference lines?\b", item.explanation, re.IGNORECASE
+        ):
+            errors.append(
+                f"Explanation {finding_id!r} must identify the smaller angle "
+                "between wall reference lines."
+            )
+        if not re.search(
+            r"\bnot\s+(?:a\s+)?(?:room\s+)?interior\s+angle\b",
+            item.explanation,
+            re.IGNORECASE,
+        ):
+            errors.append(
+                f"Explanation {finding_id!r} must distinguish this from a room "
+                "interior angle."
+            )
+        if not re.search(r"\bjunction\b", item.architect_check, re.IGNORECASE):
+            errors.append(
+                f"architect_check for {finding_id!r} must identify the "
+                "connected-wall junction."
+            )
+    elif finding_kind == "height":
+        if not re.search(r"\bneeds?\s+review\b", item.explanation, re.IGNORECASE):
+            errors.append(
+                f"Explanation {finding_id!r} must describe the fractional "
+                "height as needing review."
+            )
+        if re.search(
+            r"\b(?:confirmed|proven)\s+(?:modeling|modelling)\s+error\b",
+            item.explanation,
+            re.IGNORECASE,
+        ) and not re.search(
+            r"\bnot\b(?:\s+\w+){0,4}\s+(?:a\s+)?(?:confirmed|proven)\s+"
+            r"(?:modeling|modelling)\s+error\b",
+            item.explanation,
+            re.IGNORECASE,
+        ):
+            errors.append(
+                f"Explanation {finding_id!r} must not present review as a "
+                "confirmed modelling error."
+            )
+    elif finding_kind == "wall_end":
+        if not re.search(r"\bendpoint\b", item.architect_check, re.IGNORECASE):
+            errors.append(
+                f"architect_check for {finding_id!r} must identify the endpoint."
+            )
+        if not re.search(
+            r"\b(?:face|reference line)\b",
+            item.architect_check,
+            re.IGNORECASE,
+        ):
+            errors.append(
+                f"architect_check for {finding_id!r} must name the target "
+                "face or reference line."
+            )
     normalized_explanation = re.sub(
         r"\W+", " ", item.explanation.casefold()
     ).strip()
@@ -627,16 +943,16 @@ def _validate_explanation_text(
     return errors
 
 
-def explain_wall_end_findings(
+def explain_geometry_findings(
     geometry_report: Mapping[str, Any],
     model_client: ExplanationModelClient,
+    finding_types: set[str],
 ) -> dict[str, Any]:
-    """Explain only the two verified findings and join text to Python sources."""
-    source_findings = geometry_report.get("wall_end_findings", [])
+    """Explain selected Python findings and join text to their source data."""
+    source_findings: list[dict[str, Any]] = []
     result: dict[str, Any] = {
         "tapir_version": geometry_report.get("tapir_version"),
         "source_findings": source_findings,
-        "penetration_depth_definition": _PENETRATION_DEPTH_DEFINITION,
         "finding_results": [],
         "python_joined_findings": [],
         "validation": {
@@ -647,11 +963,44 @@ def explain_wall_end_findings(
     }
 
     try:
-        model_records, sources_by_id, measurements_by_id = _prepare_model_input(
-            geometry_report
-        )
+        if not finding_types or finding_types - {"wall_end", "height", "angle"}:
+            raise ValueError("Unsupported or empty finding type selection.")
+        model_records: list[tuple[str, str, dict[str, Any]]] = []
+        sources_by_id: dict[str, dict[str, Any]] = {}
+        measurements_by_id: dict[str, dict[str, Any]] = {}
+        if "wall_end" in finding_types:
+            wall_end_records, wall_end_sources, measurements_by_id = (
+                _prepare_model_input(geometry_report)
+            )
+            model_records.extend(
+                (finding_id, "wall_end", record)
+                for finding_id, record in wall_end_records
+            )
+            sources_by_id.update(wall_end_sources)
+            result["penetration_depth_definition"] = (
+                _PENETRATION_DEPTH_DEFINITION
+            )
+        fractional_types = finding_types & {"height", "angle"}
+        if fractional_types:
+            fractional_records, fractional_sources = (
+                _prepare_fractional_model_input(
+                    geometry_report,
+                    fractional_types,
+                )
+            )
+            model_records.extend(fractional_records)
+            sources_by_id.update(fractional_sources)
+        source_findings = list(sources_by_id.values())
+        result["source_findings"] = source_findings
+        if not model_records:
+            result["validation"] = {
+                "schema": "not_sent",
+                "source_match": "passed",
+                "details": "No needs_review findings were available for the selection.",
+            }
+            return result
     except (KeyError, TypeError, ValueError) as exc:
-        logger.info("Wall-end explanation not sent: %s", exc)
+        logger.info("Finding explanation not sent: %s", exc)
         result["validation"] = {
             "schema": "not_sent",
             "source_match": "failed",
@@ -661,25 +1010,33 @@ def explain_wall_end_findings(
 
     joined_findings: list[dict[str, Any]] = []
     overall_errors: list[dict[str, Any]] = []
-    for finding_id, record in model_records:
+    for finding_id, finding_kind, record in model_records:
         previous_rejection_reason = "None; this is the first attempt."
         attempts: list[dict[str, Any]] = []
         accepted_result: dict[str, Any] | None = None
 
         for attempt_number in range(1, _MAX_ATTEMPTS + 1):
-            prompt = _EXPLANATION_PROMPT.format(
-                worked_example=(
-                    _INSIDE_WALL_EXAMPLE
-                    if "penetration_depth" in record
-                    else _CLOSE_FINDING_EXAMPLE
-                ),
-                retry_feedback=previous_rejection_reason,
-                input_data=json.dumps(
-                    record,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                ),
-            )
+            input_data = json.dumps(record, ensure_ascii=False, allow_nan=False)
+            if finding_kind == "height":
+                prompt = _HEIGHT_PROMPT.format(
+                    retry_feedback=previous_rejection_reason,
+                    input_data=input_data,
+                )
+            elif finding_kind == "angle":
+                prompt = _ANGLE_PROMPT.format(
+                    retry_feedback=previous_rejection_reason,
+                    input_data=input_data,
+                )
+            else:
+                prompt = _EXPLANATION_PROMPT.format(
+                    worked_example=(
+                        _INSIDE_WALL_EXAMPLE
+                        if "penetration_depth" in record
+                        else _CLOSE_FINDING_EXAMPLE
+                    ),
+                    retry_feedback=previous_rejection_reason,
+                    input_data=input_data,
+                )
             try:
                 raw_response, finish_reason = model_client.generate_with_metadata(
                     prompt,
@@ -719,6 +1076,7 @@ def explain_wall_end_findings(
                         response,
                         record,
                         finding_id,
+                        finding_kind,
                     )
                     if match_errors:
                         reason = "; ".join(match_errors)
@@ -748,9 +1106,15 @@ def explain_wall_end_findings(
                         accepted_result = parsed_output
 
             attempts.append(attempt_result)
+            finding_label = (
+                "Wall-end"
+                if finding_kind == "wall_end"
+                else finding_kind.replace("_", " ").title()
+            )
             logger.info(
-                "Wall-end finding %s attempt %d/%d %s "
+                "%s finding %s attempt %d/%d %s "
                 "(finish_reason=%s): %s",
+                finding_label,
                 finding_id,
                 attempt_number,
                 _MAX_ATTEMPTS,
@@ -797,27 +1161,28 @@ def explain_wall_end_findings(
             )
         )
 
-        result["finding_results"].append(
-            {
-                "finding_id": finding_id,
-                "status": "accepted" if accepted else "rejected",
-                "schema": schema_status,
-                "attempts_needed": len(attempts),
-                "reasons": [
-                    {
-                        "attempt": attempt["attempt"],
-                        "status": attempt["status"],
-                        "reason": attempt["reason"],
-                    }
-                    for attempt in attempts
-                ],
-                "qwen_input": record,
-                "python_measurements": measurements_by_id.get(finding_id),
-                "attempts": attempts,
-                "qwen_validated_result": accepted_result,
-                "python_joined_finding": joined_finding,
-            }
-        )
+        finding_result = {
+            "finding_id": finding_id,
+            "status": "accepted" if accepted else "rejected",
+            "schema": schema_status,
+            "attempts_needed": len(attempts),
+            "reasons": [
+                {
+                    "attempt": attempt["attempt"],
+                    "status": attempt["status"],
+                    "reason": attempt["reason"],
+                }
+                for attempt in attempts
+            ],
+            "qwen_input": record,
+            "python_measurements": measurements_by_id.get(finding_id),
+            "attempts": attempts,
+            "qwen_validated_result": accepted_result,
+            "python_joined_finding": joined_finding,
+        }
+        if finding_kind != "wall_end":
+            finding_result["finding_type"] = finding_kind
+        result["finding_results"].append(finding_result)
 
     result["python_joined_findings"] = joined_findings
     result["validation"] = {
@@ -830,6 +1195,31 @@ def explain_wall_end_findings(
         "details": overall_errors or None,
     }
     return result
+
+
+def explain_wall_end_findings(
+    geometry_report: Mapping[str, Any],
+    model_client: ExplanationModelClient,
+) -> dict[str, Any]:
+    """Explain the verified wall-end findings using the established workflow."""
+    return explain_geometry_findings(
+        geometry_report,
+        model_client,
+        {"wall_end"},
+    )
+
+
+def explain_fractional_findings(
+    geometry_report: Mapping[str, Any],
+    model_client: ExplanationModelClient,
+    finding_types: tuple[str, ...] = ("height", "angle"),
+) -> dict[str, Any]:
+    """Explain only Python-detected fractional height and angle findings."""
+    return explain_geometry_findings(
+        geometry_report,
+        model_client,
+        set(finding_types),
+    )
 
 
 def repeat_wall_end_explanations(
@@ -952,10 +1342,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--repeat",
         type=_positive_repeat_count,
-        default=5,
-        help="number of per-finding live explanation runs (default: 5)",
+        help="number of per-finding wall-end explanation runs (default: 5)",
+    )
+    parser.add_argument(
+        "--finding-types",
+        nargs="+",
+        choices=("wall_end", "height", "angle"),
+        default=["wall_end"],
+        help="finding categories to explain (default: wall_end)",
     )
     args = parser.parse_args(argv)
+    if "wall_end" in args.finding_types and len(args.finding_types) > 1:
+        parser.error("wall_end cannot be combined with height or angle.")
+    if "wall_end" not in args.finding_types and args.repeat is not None:
+        parser.error("--repeat is reserved for the wall_end workflow.")
 
     try:
         geometry_report = retrieve_wall_geometry(ArchicadConnection())
@@ -964,11 +1364,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        result = repeat_wall_end_explanations(
-            geometry_report,
-            LMStudioClient(max_tokens=1024),
-            repeat_count=args.repeat,
-        )
+        model_client = LMStudioClient(max_tokens=1024)
+        if args.finding_types == ["wall_end"]:
+            result = repeat_wall_end_explanations(
+                geometry_report,
+                model_client,
+                repeat_count=args.repeat or 5,
+            )
+        else:
+            result = explain_fractional_findings(
+                geometry_report,
+                model_client,
+                tuple(args.finding_types),
+            )
     except (URLError, TimeoutError, RuntimeError) as exc:
         result = {
             "tapir_version": geometry_report.get("tapir_version"),
