@@ -11,6 +11,8 @@ const elements = {
   conversation: document.querySelector("#conversation"),
   modelSelect: document.querySelector("#model-select"),
   modelStatus: document.querySelector("#model-status"),
+  onlineConfirmation: document.querySelector("#online-confirmation"),
+  syntheticConfirmation: document.querySelector("#synthetic-confirmation"),
   refreshModels: document.querySelector("#refresh-models"),
   questionForm: document.querySelector("#question-form"),
   question: document.querySelector("#question-input"),
@@ -231,9 +233,12 @@ function appendMessage(role, text, metadata = []) {
 }
 
 function updateSendButton() {
+  const isOnline = elements.modelSelect.value.startsWith("online:");
   elements.sendButton.disabled =
     !currentState || !currentState.report || questionPending ||
-    !elements.question.value.trim() || !elements.modelSelect.value;
+    !elements.question.value.trim() || !elements.modelSelect.value ||
+    (isOnline && !elements.syntheticConfirmation.checked);
+  elements.onlineConfirmation.hidden = !isOnline;
 }
 
 async function refreshModels() {
@@ -243,16 +248,15 @@ async function refreshModels() {
     const result = await requestJson("/api/models");
     const previousValue = elements.modelSelect.value;
     elements.modelSelect.replaceChildren();
+    const enabledValues = [];
     if (result.models.length) {
       for (const modelId of result.models) {
         const option = document.createElement("option");
         option.value = modelId;
         option.textContent = `Local · ${modelId}`;
         elements.modelSelect.append(option);
+        enabledValues.push(modelId);
       }
-      elements.modelSelect.value = result.models.includes(previousValue)
-        ? previousValue
-        : result.models[0];
       elements.modelStatus.textContent =
         "Local models are read from LM Studio. Changing the selection sends nothing.";
     } else {
@@ -260,16 +264,28 @@ async function refreshModels() {
       option.value = "";
       option.textContent = "Local model unavailable";
       option.disabled = true;
-      option.selected = true;
       elements.modelSelect.append(option);
+    }
+    for (const provider of ["claude", "groq"]) {
+      const config = result.online_providers?.[provider] || {};
+      const option = document.createElement("option");
+      option.value = `online:${provider}`;
+      option.disabled = config.enabled !== true;
+      option.textContent = config.enabled
+        ? `${provider === "claude" ? "Claude" : "Groq"} · ${config.model_name} · Online comparison`
+        : `${provider === "claude" ? "Claude" : "Groq"} · Setup needed`;
+      elements.modelSelect.append(option);
+      if (!option.disabled) enabledValues.push(option.value);
+    }
+    if (enabledValues.includes(previousValue)) {
+      elements.modelSelect.value = previousValue;
+    } else {
+      elements.modelSelect.value = enabledValues[0] || "";
+    }
+    if (!result.models.length) {
       elements.modelStatus.textContent =
         result.message || "No local model is available. Start LM Studio and load a model.";
     }
-    const claude = document.createElement("option");
-    claude.value = "claude";
-    claude.textContent = "Claude · Online comparison — Setup needed";
-    claude.disabled = true;
-    elements.modelSelect.append(claude);
   } catch (error) {
     elements.modelStatus.textContent =
       error.message || "Could not read the LM Studio model list.";
@@ -281,6 +297,7 @@ async function refreshModels() {
 
 async function checkCurrentModel() {
   elements.checkButton.disabled = true;
+  elements.syntheticConfirmation.checked = false;
   clearCurrentReport();
   setStatus("Checking the current Archicad model…", "busy");
   try {
@@ -314,28 +331,40 @@ async function submitQuestion(event) {
   const question = elements.question.value.trim();
   const modelId = elements.modelSelect.value;
   if (!question || !modelId) return;
+  const syntheticConfirmation = elements.syntheticConfirmation.checked;
+  const isOnline = modelId.startsWith("online:");
+  const selectedLabel =
+    elements.modelSelect.selectedOptions[0]?.textContent || modelId;
 
   appendMessage("user", question);
   elements.question.value = "";
+  elements.syntheticConfirmation.checked = false;
   questionPending = true;
   updateSendButton();
   const waiting = appendMessage(
     "assistant",
-    "Waiting for the local model…",
-    [`Local · ${modelId}`],
+    isOnline ? "Waiting for the online model…" : "Waiting for the local model…",
+    [selectedLabel],
   );
   setStatus("The model is preparing an answer from the current report…", "busy");
   try {
     const result = await requestJson("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ model_id: modelId, question }),
+      body: JSON.stringify({
+        model_id: modelId,
+        question,
+        synthetic_confirmation: syntheticConfirmation,
+      }),
     });
     waiting.remove();
+    const modelLabel = result.provider === "local"
+      ? `Local · ${result.model_name}`
+      : `${result.provider === "claude" ? "Claude" : "Groq"} · ${result.model_name} · Online comparison`;
     appendMessage(
       "assistant",
       result.answer,
       [
-        `Local · ${result.model_name}`,
+        modelLabel,
         `Report · ${formatTime(result.report_time)}`,
         result.disclaimer,
       ],
@@ -354,6 +383,11 @@ async function submitQuestion(event) {
 elements.checkButton.addEventListener("click", checkCurrentModel);
 elements.refreshModels.addEventListener("click", refreshModels);
 elements.question.addEventListener("input", updateSendButton);
+elements.modelSelect.addEventListener("change", () => {
+  elements.syntheticConfirmation.checked = false;
+  updateSendButton();
+});
+elements.syntheticConfirmation.addEventListener("change", updateSendButton);
 elements.questionForm.addEventListener("submit", submitQuestion);
 
 async function initialize() {

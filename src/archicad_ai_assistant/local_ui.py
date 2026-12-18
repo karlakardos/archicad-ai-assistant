@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import threading
 from collections.abc import Callable, Mapping
 from datetime import datetime
@@ -21,6 +22,11 @@ from archicad_ai_assistant.archicad_connection import (
     ArchicadConnectionError,
 )
 from archicad_ai_assistant.model_client import LMStudioClient
+from archicad_ai_assistant.online_model_client import (
+    OnlineModelError,
+    generate_claude,
+    generate_groq,
+)
 from archicad_ai_assistant.wall_end_explanation import (
     build_qc_report,
     format_qc_report_text,
@@ -40,6 +46,11 @@ STATIC_FILES = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
 }
 ANSWER_DISCLAIMER = "Model answer, not verified by Python"
+ONLINE_ANSWER_DISCLAIMER = "Online model answer, not verified by Python"
+ONLINE_MODEL_PROVIDERS = {
+    "online:claude": "claude",
+    "online:groq": "groq",
+}
 ANSWER_INSTRUCTIONS = """\
 You answer questions about an Archicad geometry review.
 Answer only from the supplied Python-authored report. If the report does not
@@ -55,6 +66,10 @@ class ChatModel(Protocol):
 
 class CheckInProgressError(RuntimeError):
     """Raised when a new current-model check is already running."""
+
+
+class OnlineConfirmationRequiredError(ValueError):
+    """Raised when online data is sent without explicit synthetic-data consent."""
 
 
 class LocalUIState:
@@ -183,6 +198,9 @@ class LocalUIState:
         self,
         model_id: str,
         question: str,
+        *,
+        synthetic_confirmation: bool = False,
+        online_credentials: Mapping[str, str] | None = None,
     ) -> dict[str, str]:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("Enter a question before sending.")
@@ -199,17 +217,6 @@ class LocalUIState:
         if report_text is None or report_time is None:
             raise LookupError("Check the current model before asking a question.")
 
-        models = self._models_provider()
-        if not models.get("available"):
-            raise RuntimeError(
-                models.get("message")
-                or "LM Studio is unavailable. Start its local server and load a model."
-            )
-        if model_id not in models.get("models", []):
-            raise LookupError(
-                "That model is no longer loaded in LM Studio. Refresh the model list."
-            )
-
         prompt = (
             f"{ANSWER_INSTRUCTIONS}\n"
             f"Source report time: {report_time}\n\n"
@@ -218,17 +225,53 @@ class LocalUIState:
             "END PYTHON QC REPORT\n\n"
             f"Question: {question.strip()}"
         )
-        client = self._model_factory(
-            model_id=model_id,
-            base_url=LM_STUDIO_BASE_URL,
-            max_tokens=1024,
-        )
-        answer = client.generate(prompt)
+        provider = ONLINE_MODEL_PROVIDERS.get(model_id)
+        if provider is not None:
+            if not synthetic_confirmation:
+                raise OnlineConfirmationRequiredError(
+                    "Confirm this is synthetic test-model data before sending online."
+                )
+            if (
+                not isinstance(online_credentials, Mapping)
+                or not online_credentials.get("api_key")
+                or not online_credentials.get("model_name")
+            ):
+                raise OnlineModelError(
+                    f"{provider.title()} setup is needed. Configure its API key and model."
+                )
+            api_key = online_credentials["api_key"]
+            model_name = online_credentials["model_name"]
+            if provider == "claude":
+                answer = generate_claude(prompt, model_name, api_key)
+            else:
+                answer = generate_groq(prompt, model_name, api_key)
+            disclaimer = ONLINE_ANSWER_DISCLAIMER
+        else:
+            models = self._models_provider()
+            if not models.get("available"):
+                raise RuntimeError(
+                    models.get("message")
+                    or "LM Studio is unavailable. Start its local server and load a model."
+                )
+            if model_id not in models.get("models", []):
+                raise LookupError(
+                    "That model is no longer loaded in LM Studio. Refresh the model list."
+                )
+            client = self._model_factory(
+                model_id=model_id,
+                base_url=LM_STUDIO_BASE_URL,
+                max_tokens=1024,
+            )
+            answer = client.generate(prompt)
+            model_name = model_id
+            provider = "local"
+            disclaimer = ANSWER_DISCLAIMER
         return {
             "answer": answer,
-            "model_name": model_id,
+            "model_name": model_name,
             "report_time": report_time,
-            "disclaimer": ANSWER_DISCLAIMER,
+            "disclaimer": disclaimer,
+            "provider": provider,
         }
 
     def model_status(self) -> dict[str, Any]:
@@ -279,6 +322,21 @@ def get_lm_studio_models() -> dict[str, Any]:
             "message": "LM Studio is running, but no model is loaded.",
         }
     return {"available": True, "models": model_ids, "message": None}
+
+
+def _online_environment_names(provider: str) -> tuple[str, str]:
+    if provider == "claude":
+        return "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"
+    return "GROQ_API_KEY", "GROQ_MODEL"
+
+
+def _validated_online_credentials(
+    api_key: str,
+    model: str,
+) -> dict[str, str] | None:
+    if not api_key or not model or api_key in model:
+        return None
+    return {"api_key": api_key, "model_name": model}
 
 
 class LocalUIRequestHandler(BaseHTTPRequestHandler):
@@ -354,6 +412,21 @@ class LocalUIRequestHandler(BaseHTTPRequestHandler):
             return
         if route == "/api/models":
             status = self.state.model_status()
+            provider_status: dict[str, dict[str, Any]] = {}
+            for provider in ("claude", "groq"):
+                key_name, model_name = _online_environment_names(provider)
+                config = _validated_online_credentials(
+                    os.environ.get(key_name, "").strip(),
+                    os.environ.get(model_name, "").strip(),
+                )
+                provider_status[provider] = {
+                    "enabled": config is not None,
+                    "disabled": config is None,
+                    "model_name": (
+                        config["model_name"] if config is not None else None
+                    ),
+                }
+            status["online_providers"] = provider_status
             self._send_json(200, status)
             return
         static_asset = STATIC_FILES.get(route)
@@ -395,13 +468,53 @@ class LocalUIRequestHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/chat":
+            model_id = payload.get("model_id")
+            provider = (
+                ONLINE_MODEL_PROVIDERS.get(model_id)
+                if isinstance(model_id, str)
+                else None
+            )
+            synthetic_confirmation = (
+                payload.get("synthetic_confirmation") is True
+            )
+            if provider is not None and not synthetic_confirmation:
+                self._send_json(
+                    403,
+                    {
+                        "error": (
+                            "Confirm this is synthetic test-model data before "
+                            "sending online."
+                        )
+                    },
+                )
+                return
+
+            online_credentials = None
+            if provider is not None:
+                key_name, model_name = _online_environment_names(provider)
+                online_credentials = _validated_online_credentials(
+                    os.environ.get(key_name, "").strip(),
+                    os.environ.get(model_name, "").strip(),
+                )
+            if provider is not None and online_credentials is None:
+                self._send_json(
+                    503,
+                    {"error": f"{provider.title()} setup is needed."},
+                )
+                return
             try:
                 response = self.state.answer_question(
-                    payload.get("model_id"),
+                    model_id,
                     payload.get("question"),
+                    synthetic_confirmation=synthetic_confirmation,
+                    online_credentials=online_credentials,
                 )
             except LookupError as exc:
                 self._send_json(409, {"error": str(exc)})
+            except OnlineConfirmationRequiredError as exc:
+                self._send_json(403, {"error": str(exc)})
+            except OnlineModelError as exc:
+                self._send_json(502, {"error": str(exc)})
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
             except (URLError, TimeoutError, RuntimeError) as exc:

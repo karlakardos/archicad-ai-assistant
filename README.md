@@ -67,8 +67,17 @@ python3 -m archicad_ai_assistant.local_ui
 Open `http://127.0.0.1:8765/` in your browser. The interface listens only on
 IPv4 loopback. “Check current model” reads Archicad and builds the existing
 Python QC report without saving or modifying the project. Local model answers
-are optional and are labelled as unverified by Python. The Claude comparison
-option is disabled; no report data is sent online.
+are optional and are labelled as unverified by Python. Claude and Groq options
+remain disabled until configured; neither receives report data automatically.
+
+Optional Claude and Groq comparisons use `ANTHROPIC_API_KEY`,
+`ANTHROPIC_MODEL`, `GROQ_API_KEY`, and `GROQ_MODEL` from the process
+environment. Set the required key and model name before starting the UI; do
+not put API keys in the repository. An online option stays disabled until both
+values are configured. Before each online question, confirm that the report
+and question contain synthetic test-model data, not company data. The selected
+provider receives the current Python report and that question only. Failed
+requests show an error and never switch providers automatically.
 
 ## Local model interpretation evaluation
 

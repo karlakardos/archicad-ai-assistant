@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import io
 import json
+import os
 import threading
 import unittest
+from contextlib import contextmanager
 from typing import Any
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from archicad_ai_assistant.archicad_connection import ArchicadConnectionError
@@ -72,6 +77,41 @@ class FakeChatModel:
     def generate(self, prompt: str) -> str:
         self.prompts.append(prompt)
         return "The report marks this height for review."
+
+
+@contextmanager
+def _running_server(state: LocalUIState) -> Any:
+    server = create_server(port=0, state=state)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+
+def _request_json(
+    url: str,
+    payload: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any], bytes]:
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+        headers={"Content-Type": "application/json"} if payload is not None else {},
+        method="POST" if payload is not None else "GET",
+    )
+    try:
+        with urlopen(request, timeout=2) as response:
+            body = response.read()
+            return response.status, json.loads(body), body
+    except HTTPError as error:
+        try:
+            body = error.read()
+            return error.code, json.loads(body), body
+        finally:
+            error.close()
 
 
 class LocalUIStateTests(unittest.TestCase):
@@ -162,6 +202,287 @@ class LocalUIStateTests(unittest.TestCase):
             "Model answer, not verified by Python",
         )
         self.assertIn(report_state["report_text"], model.prompts[0])
+
+    def test_local_model_factory_configuration_is_unchanged(self) -> None:
+        model = FakeChatModel()
+        factory_arguments: dict[str, Any] = {}
+
+        def model_factory(**kwargs: Any) -> FakeChatModel:
+            factory_arguments.update(kwargs)
+            return model
+
+        state = self._state(model_factory=model_factory)
+        state.refresh()
+
+        answer = state.answer_question("local-test", "What needs review?")
+
+        self.assertEqual(
+            factory_arguments,
+            {
+                "model_id": "local-test",
+                "base_url": "http://localhost:1234/v1",
+                "max_tokens": 1024,
+            },
+        )
+        self.assertEqual(answer["provider"], "local")
+        self.assertEqual(answer["disclaimer"], "Model answer, not verified by Python")
+
+    def test_online_options_are_disabled_when_key_or_model_is_missing(self) -> None:
+        cases = [
+            ("claude", {"ANTHROPIC_MODEL": "claude-test"}),
+            ("claude", {"ANTHROPIC_API_KEY": "anthropic-secret"}),
+            ("groq", {"GROQ_MODEL": "groq-test"}),
+            ("groq", {"GROQ_API_KEY": "groq-secret"}),
+        ]
+        with _running_server(self._state()) as base_url:
+            for provider, environment in cases:
+                with self.subTest(provider=provider, environment=environment):
+                    with patch.dict(os.environ, environment, clear=True):
+                        status, data, _ = _request_json(
+                            f"{base_url}/api/models"
+                        )
+                    self.assertEqual(status, 200)
+                    self.assertTrue(data["online_providers"][provider]["disabled"])
+                    self.assertIsNone(
+                        data["online_providers"][provider]["model_name"]
+                    )
+
+    def test_server_rejects_online_request_without_confirmation(self) -> None:
+        state = self._state()
+        state.refresh()
+        with _running_server(state) as base_url:
+            with patch.dict(
+                os.environ,
+                {
+                    "ANTHROPIC_API_KEY": "anthropic-secret",
+                    "ANTHROPIC_MODEL": "claude-test",
+                },
+                clear=True,
+            ), patch(
+                "archicad_ai_assistant.online_model_client.urlopen",
+                side_effect=AssertionError("online request must not be sent"),
+            ):
+                status, data, _ = _request_json(
+                    f"{base_url}/api/chat",
+                    {
+                        "model_id": "online:claude",
+                        "question": "What needs review?",
+                    },
+                )
+        self.assertEqual(status, 403)
+        self.assertIn("synthetic test-model data", data["error"])
+
+    def test_online_models_receive_the_same_report_prompt_as_local(self) -> None:
+        local_model = FakeChatModel()
+
+        def model_factory(**kwargs: Any) -> FakeChatModel:
+            del kwargs
+            return local_model
+
+        state = self._state(model_factory=model_factory)
+        report_state = state.refresh()
+        local_answer = state.answer_question("local-test", "What needs review?")
+        self.assertEqual(local_answer["provider"], "local")
+        sent_requests: list[tuple[str, dict[str, Any], Any]] = []
+
+        def fake_urlopen(request: Any, timeout: int) -> io.BytesIO:
+            del timeout
+            payload = json.loads(request.data)
+            sent_requests.append((request.full_url, payload, request))
+            if request.full_url.endswith("/messages"):
+                response = {"content": [{"type": "text", "text": "Claude test answer"}]}
+            else:
+                response = {
+                    "choices": [
+                        {"message": {"content": "Groq test answer"}}
+                    ]
+                }
+            return io.BytesIO(json.dumps(response).encode("utf-8"))
+
+        with _running_server(state) as base_url:
+            with patch.dict(
+                os.environ,
+                {
+                    "ANTHROPIC_API_KEY": "anthropic-secret",
+                    "ANTHROPIC_MODEL": "claude-test",
+                    "GROQ_API_KEY": "groq-secret",
+                    "GROQ_MODEL": "groq-test",
+                },
+                clear=True,
+            ), patch(
+                "archicad_ai_assistant.online_model_client.urlopen",
+                side_effect=fake_urlopen,
+            ):
+                claude_status, claude, _ = _request_json(
+                    f"{base_url}/api/chat",
+                    {
+                        "model_id": "online:claude",
+                        "question": "What needs review?",
+                        "synthetic_confirmation": True,
+                    },
+                )
+                groq_status, groq, _ = _request_json(
+                    f"{base_url}/api/chat",
+                    {
+                        "model_id": "online:groq",
+                        "question": "What needs review?",
+                        "synthetic_confirmation": True,
+                    },
+                )
+
+        self.assertEqual((claude_status, groq_status), (200, 200))
+        self.assertEqual(len(sent_requests), 2)
+        for _, payload, _ in sent_requests:
+            prompt = (
+                payload["messages"][0]["content"]
+                if "messages" in payload
+                else ""
+            )
+            self.assertEqual(prompt, local_model.prompts[0])
+            self.assertIn(report_state["report_text"], prompt)
+        self.assertEqual(claude["provider"], "claude")
+        self.assertEqual(groq["provider"], "groq")
+        self.assertEqual(claude["model_name"], "claude-test")
+        self.assertEqual(groq["model_name"], "groq-test")
+        self.assertEqual(claude["report_time"], report_state["report_time"])
+        self.assertEqual(groq["report_time"], report_state["report_time"])
+        self.assertEqual(
+            claude["disclaimer"],
+            "Online model answer, not verified by Python",
+        )
+        self.assertEqual(
+            groq["disclaimer"],
+            "Online model answer, not verified by Python",
+        )
+        claude_request = sent_requests[0][2]
+        groq_request = sent_requests[1][2]
+        self.assertEqual(
+            sent_requests[0][0],
+            "https://api.anthropic.com/v1/messages",
+        )
+        self.assertEqual(
+            sent_requests[1][0],
+            "https://api.groq.com/openai/v1/chat/completions",
+        )
+        self.assertEqual(
+            claude_request.get_header("X-api-key"),
+            "anthropic-secret",
+        )
+        self.assertEqual(
+            claude_request.get_header("Anthropic-version"),
+            "2023-06-01",
+        )
+        self.assertEqual(
+            groq_request.get_header("Authorization"),
+            "Bearer groq-secret",
+        )
+        self.assertEqual(
+            claude_request.get_header("Content-type"),
+            "application/json",
+        )
+        self.assertEqual(
+            groq_request.get_header("Content-type"),
+            "application/json",
+        )
+
+    def test_provider_errors_and_responses_never_expose_api_keys(self) -> None:
+        state = self._state()
+        state.refresh()
+        api_key = "anthropic-private-test-key"
+        with _running_server(state) as base_url:
+            with patch.dict(
+                os.environ,
+                {
+                    "ANTHROPIC_API_KEY": api_key,
+                    "ANTHROPIC_MODEL": "claude-test",
+                },
+                clear=True,
+            ):
+                _, _, model_status_body = _request_json(
+                    f"{base_url}/api/models"
+                )
+                self.assertNotIn(api_key.encode(), model_status_body)
+
+                def fake_http_error(request: Any, timeout: int) -> Any:
+                    del timeout
+                    raise HTTPError(
+                        request.full_url,
+                        401,
+                        "Unauthorized",
+                        None,
+                        io.BytesIO(api_key.encode()),
+                    )
+
+                with patch(
+                    "archicad_ai_assistant.online_model_client.urlopen",
+                    side_effect=fake_http_error,
+                ):
+                    status, data, body = _request_json(
+                        f"{base_url}/api/chat",
+                        {
+                            "model_id": "online:claude",
+                            "question": "What needs review?",
+                            "synthetic_confirmation": True,
+                        },
+                    )
+                self.assertEqual(status, 502)
+                self.assertNotIn(api_key, data["error"])
+                self.assertNotIn(api_key.encode(), body)
+                self.assertIn("authentication failed", data["error"])
+
+                for failure, expected_message in (
+                    (
+                        HTTPError(
+                            "https://api.anthropic.com/v1/messages",
+                            429,
+                            "Too Many Requests",
+                            None,
+                            io.BytesIO(api_key.encode()),
+                        ),
+                        "quota or rate limit",
+                    ),
+                    (URLError(api_key), "could not be reached"),
+                ):
+                    with self.subTest(expected_message=expected_message):
+                        with patch(
+                            "archicad_ai_assistant.online_model_client.urlopen",
+                            side_effect=failure,
+                        ):
+                            status, data, body = _request_json(
+                                f"{base_url}/api/chat",
+                                {
+                                    "model_id": "online:claude",
+                                    "question": "What needs review?",
+                                    "synthetic_confirmation": True,
+                                },
+                            )
+                        self.assertEqual(status, 502)
+                        self.assertIn(expected_message, data["error"])
+                        self.assertNotIn(api_key, data["error"])
+                        self.assertNotIn(api_key.encode(), body)
+
+                def fake_key_echo(request: Any, timeout: int) -> io.BytesIO:
+                    del request, timeout
+                    response = {
+                        "content": [{"type": "text", "text": api_key}]
+                    }
+                    return io.BytesIO(json.dumps(response).encode("utf-8"))
+
+                with patch(
+                    "archicad_ai_assistant.online_model_client.urlopen",
+                    side_effect=fake_key_echo,
+                ):
+                    status, data, body = _request_json(
+                        f"{base_url}/api/chat",
+                        {
+                            "model_id": "online:claude",
+                            "question": "What needs review?",
+                            "synthetic_confirmation": True,
+                        },
+                    )
+                self.assertEqual(status, 502)
+                self.assertNotIn(api_key, data["error"])
+                self.assertNotIn(api_key.encode(), body)
 
     def test_server_binds_to_ipv4_loopback_only(self) -> None:
         server = create_server(port=0, state=self._state())
