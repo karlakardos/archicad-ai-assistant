@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f3ed">
+    <title>Archicad · Geometry Review</title>
+    <link rel="stylesheet" href="/app.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="Archicad Geometry Review home">
+          <span class="brand-mark" aria-hidden="true">A</span>
+          <span>Archicad <span class="brand-divider">·</span> Geometry Review</span>
+        </a>
+        <div class="topbar-note">
+          <span class="connection-dot" aria-hidden="true"></span>
+          Local workspace
+        </div>
+      </header>
+
+      <main>
+        <section class="page-heading" aria-labelledby="page-title">
+          <div>
+            <p class="eyebrow">BIM quality control</p>
+            <h1 id="page-title">Geometry review</h1>
+            <p class="page-description">
+              Review Python-detected wall findings from the open Archicad model.
+            </p>
+          </div>
+          <div class="check-area">
+            <button id="check-button" class="button button-primary" type="button">
+              <span class="button-icon" aria-hidden="true">↻</span>
+              <span>Check current model</span>
+            </button>
+            <p class="last-success">
+              Last successful check
+              <time id="last-success-time">Not checked yet</time>
+            </p>
+          </div>
+        </section>
+
+        <div id="check-status" class="status-banner" role="status" aria-live="polite">
+          Ready when you are. A fresh check reads the current model.
+        </div>
+
+        <section class="workspace-grid" aria-label="Geometry review workspace">
+          <section class="panel findings-panel" aria-labelledby="findings-title">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">Python-authored report</p>
+                <h2 id="findings-title">Findings</h2>
+              </div>
+              <span id="completeness-badge" class="completeness-badge" hidden></span>
+            </div>
+
+            <div class="metric-row" aria-live="polite">
+              <div class="metric">
+                <span class="metric-value" id="finding-count">—</span>
+                <span class="metric-label">Unique findings</span>
+              </div>
+              <div class="metric">
+                <span class="metric-value" id="wall-count">—</span>
+                <span class="metric-label">Distinct walls</span>
+              </div>
+            </div>
+
+            <p class="shared-note">
+              A finding shared by two walls appears under both walls but counts once.
+            </p>
+            <div id="findings-list" class="findings-list">
+              <div class="empty-state">
+                <span class="empty-icon" aria-hidden="true">⌁</span>
+                <p>Run a check to load findings from the current model.</p>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel conversation-panel" aria-labelledby="conversation-title">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">Report-grounded assistance</p>
+                <h2 id="conversation-title">Conversation</h2>
+              </div>
+              <span class="local-pill">Local first</span>
+            </div>
+
+            <div id="conversation" class="conversation" aria-live="polite">
+              <div class="conversation-intro">
+                <span class="assistant-mark" aria-hidden="true">A</span>
+                <div>
+                  <p class="intro-title">Ask about this report</p>
+                  <p class="intro-copy">
+                    Answers use the current Python report. Measurements and review
+                    status remain Python-authored.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <form id="question-form" class="question-form">
+              <label for="model-select" class="field-label">Answer with</label>
+              <div class="model-select-row">
+                <select id="model-select" name="model_id" aria-describedby="model-status">
+                  <option value="" selected>Checking LM Studio models…</option>
+                  <option value="claude" disabled>Claude · Online comparison — Setup needed</option>
+                </select>
+                <button id="refresh-models" class="button button-secondary" type="button">
+                  Refresh
+                </button>
+              </div>
+              <p id="model-status" class="field-hint" role="status">
+                Model selection does not send anything.
+              </p>
+              <label for="question-input" class="field-label question-label">
+                Your question
+              </label>
+              <textarea
+                id="question-input"
+                name="question"
+                rows="4"
+                maxlength="4000"
+                placeholder="Ask about a measurement or finding…"
+                disabled
+                required
+              ></textarea>
+              <div class="form-footer">
+                <span id="question-hint" class="field-hint">
+                  Check the current model before asking.
+                </span>
+                <button id="send-button" class="button button-primary" type="submit" disabled>
+                  Send question
+                  <span aria-hidden="true">→</span>
+                </button>
+              </div>
+            </form>
+          </section>
+        </section>
+
+        <footer class="page-footer">
+          <span>Measurements, status and completeness are determined by Python.</span>
+          <span>Archicad access is read-only.</span>
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>

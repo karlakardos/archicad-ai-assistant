@@ -54,6 +54,22 @@ print(client.generate("Reply with a short greeting."))
 The model-client unit tests use a mocked HTTP response and do not require
 LM Studio to be running.
 
+## Local Archicad geometry review
+
+Start Archicad with the project open and the Tapir add-on available. To use
+questions, also start LM Studio's local server and load a model. From the
+repository root, run:
+
+```bash
+python3 -m archicad_ai_assistant.local_ui
+```
+
+Open `http://127.0.0.1:8765/` in your browser. The interface listens only on
+IPv4 loopback. “Check current model” reads Archicad and builds the existing
+Python QC report without saving or modifying the project. Local model answers
+are optional and are labelled as unverified by Python. The Claude comparison
+option is disabled; no report data is sent online.
+
 ## Local model interpretation evaluation
 
 This opt-in robustness evaluation sends three alternative formulations and
